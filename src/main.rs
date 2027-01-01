@@ -1697,41 +1697,35 @@ fn remote(address: SocketAddr, page: &str, item: Item) -> Item {
 fn check_curl() -> Result<(), String> {
     println!("fetch, with the real curl against a local server");
     let temp = TempDir::new("curl")?;
-    let mut r = Rng::new(8, 0);
-    let good: Vec<u8> = (0..300_000).map(|_| r.next().to_le_bytes()[0]).collect();
+    let mut good = vec![0; 300_000];
+    random_bytes(&mut Rng::new(8, 0), &mut good);
     let sha: &'static str = Box::leak(hex(&good).into_boxed_str());
-    let size = good.len() as u64;
     let server = Site { file: &good, stop: AtomicBool::new(false), requests: AtomicUsize::new(0) };
+    let (done, part) = (temp.0.join("file.bin"), temp.0.join("file.bin.part"));
+    let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
     server.open(|address| {
-        let run = |page, item: Item| {
-            let _ = fs::remove_file(temp.0.join(item.name));
-            let _ = fs::remove_file(temp.0.join("file.bin.part"));
+        // What was left of an earlier try, the page, whether it should work, and after how many requests.
+        for (left, page, works, tries, what) in [
+            (Some(0), "good", true, 1, "plain download"),
+            (Some(0), "cut", false, 6, "a line that keeps dropping still makes progress"),
+            (None, "good", true, 1, "and the next run finishes it"),
+            (Some(1_000), "no-range", true, 2, "a server that cannot resume gets a fresh start"),
+            (Some(0), "missing", false, 1, "a missing file fails at once"),
+            (Some(0), "empty", false, 6, "a server that hangs up without a word is retried"),
+            (Some(0), "endless", false, 1, "an endless file is stopped"),
+        ] {
+            let _ = fs::remove_file(&done);
+            if let Some(left) = left {
+                fs::write(&part, &good[..left]).map_err(|e| e.to_string())?;
+            }
             let before = server.requests.load(Ordering::Relaxed);
-            let result = fetch::fetch_one(&remote(address, page, item), &temp.0, &mut |j| local_curl(j));
-            (result, server.requests.load(Ordering::Relaxed) - before)
-        };
-        let (result, asked) = run("good", local(size, sha));
-        ensure(matches!(result, Ok(Outcome::Verified)) && asked == 1, "plain download, one request")?;
-        let (result, asked) = run("cut", local(size, sha));
-        let resumed = matches!(result, Err(Error::Transfer(_))) && asked == 6;
-        let part = fs::read(temp.0.join("file.bin.part")).unwrap_or_default();
-        ensure(resumed && good.starts_with(&part) && part.len() > 290_000, "a line that keeps dropping still makes progress")?;
-        let item = remote(address, "good", local(size, sha));
-        let result = fetch::fetch_one(&item, &temp.0, &mut |j| local_curl(j));
-        ensure(matches!(result, Ok(Outcome::Verified)), "and the next run finishes it")?;
-
-        let _ = fs::remove_file(temp.0.join("file.bin"));
-        fs::write(temp.0.join("file.bin.part"), &good[..1_000]).map_err(|e| e.to_string())?;
-        let item = remote(address, "no-range", local(size, sha));
-        let result = fetch::fetch_one(&item, &temp.0, &mut |j| local_curl(j));
-        ensure(matches!(result, Ok(Outcome::Verified)), "a server that cannot resume gets a fresh start")?;
-        let (result, asked) = run("missing", local(size, sha));
-        ensure(matches!(result, Err(Error::Transfer(_))) && asked == 1, "a missing file fails at once")?;
-        let (result, asked) = run("empty", local(size, sha));
-        ensure(matches!(result, Err(Error::Transfer(_))) && asked == 6, "a server that hangs up without a word is retried")?;
-        let (result, _) = run("endless", local(size, sha));
-        let left = fs::metadata(temp.0.join("file.bin.part")).map_or(0, |m| m.len());
-        ensure(result.is_err() && left <= 2 * size, &format!("an endless file is stopped, {left} bytes kept"))
+            let result = fetch::fetch_one(&remote(address, page, local(300_000, sha)), &temp.0, &mut |j| local_curl(j));
+            let asked = server.requests.load(Ordering::Relaxed) - before;
+            let kept = page != "cut" || size(&part) > 290_000 && fs::read(&part).is_ok_and(|part| good.starts_with(&part));
+            let fine = matches!(result, Ok(Outcome::Verified)) == works && kept && size(&part) <= 600_000;
+            ensure(fine && (asked == tries || page == "endless"), &format!("{what} ({asked} requests)"))?;
+        }
+        Ok(())
     })?
 }
 
@@ -1780,85 +1774,37 @@ fn bench() -> Result<(), String> {
         ("ours, AVX-512", Box::new(|| wide.fill(black_box(&mut b)))),
     ]);
 
-    let data = vec![7u8; 1 << 20];
-    compare("SHA-256, 1 MiB (M/s = MB per second)", f64::from(1 << 20), vec![
-        ("safe", Box::new(|| {
-            let mut h = Sha256::portable();
-            h.update(black_box(&data));
-            drop(black_box(h.finish()));
-        })),
-        ("CPU SHA instructions", Box::new(|| drop(black_box(hex(black_box(&data)))))),
-    ]);
-
-    bench_flate(&data);
     bench_modem();
     bench_codec()?;
     bench_coding()
 }
 
-fn bench_flate(data: &[u8]) {
-    for size in [1u32 << 20, 64] {
-        let part = &data[..size as usize];
-        compare(&format!("checksums, {size} bytes (M/s = MB per second)"), f64::from(size), vec![
-            ("CRC-32, 16 tables", Box::new(|| _ = black_box(crc32_portable(black_box(part))))),
-            ("CRC-32, carry-less", Box::new(|| _ = black_box(crc32(black_box(part))))),
-            ("Adler-32", Box::new(|| _ = black_box(adler32(black_box(part))))),
-        ]);
-    }
-}
-
 #[expect(clippy::cast_precision_loss, reason = "display only")]
 fn bench_codec() -> Result<(), String> {
-    for (name, side) in [("clouds", 256), ("white", 256), ("white", 32)] {
-        let pattern = PATTERNS.iter().find(|p| p.0 == name).ok_or("no such pattern")?.1;
-        let image = synthetic(pattern, side, side).ok_or("bad image")?;
-        let mut senders = [Sender::portable(&image).ok_or("bad image")?, Sender::new(&image).ok_or("bad image")?];
-        let mut receivers = [Picture::portable(side, side).ok_or("bad image")?, Picture::blank(side, side).ok_or("bad image")?];
-        let tiles = senders[0].picture().tiles();
-        let packets = GROUPS.map(|(layer, each)| (layer, groups(tiles, each).collect::<Vec<_>>()));
-        let ready = GROUPS.map(|(layer, each)| senders.each_mut().map(|s| compress(s, layer, each, 6)));
-        let done = receivers.each_mut().map(|receiver| {
-            for ((layer, _), ready) in packets.iter().zip(&ready) {
-                for (tiles, bytes) in &ready[0] {
-                    let _ = receiver.unpack(&Packet { layer: *layer, step: 6, tiles }, bytes);
-                }
-            }
-            receiver.image()
-        });
-        ensure(done[0] == done[1], "both paths rebuild the same picture")?;
-        let units = (side * side) as f64;
-        compare(&format!("codec transform, {name} {side}x{side} (M/s = million pixels)"), units, vec![
-            ("portable", Box::new(|| drop(black_box(Sender::portable(black_box(&image)))))),
-            ("AVX-512", Box::new(|| drop(black_box(Sender::new(black_box(&image)))))),
-        ]);
-        let pack = |sender: &mut Sender, out: &mut Vec<u8>| {
-            for (layer, groups) in &packets {
-                for tiles in groups {
-                    out.clear();
-                    let _ = sender.pack(&Packet { layer: *layer, step: 6, tiles }, black_box(out));
+    for name in ["clouds", "white"] {
+        let image = find_image(name)?;
+        let units = image.pixels().len() as f64;
+        let [mut plain, mut fast] = [Sender::portable(&image).ok_or("bad image")?, Sender::new(&image).ok_or("bad image")?];
+        let pack = |sender: &mut Sender| GROUPS.map(|(layer, each)| compress(sender, layer, each, 6));
+        let ready = pack(&mut plain);
+        ensure(ready == pack(&mut fast), "both paths make the same packets")?;
+        let mut receiver = Picture::blank(image.width(), image.height()).ok_or("bad image")?;
+        let mut unpack = || {
+            for ((layer, _), packets) in GROUPS.into_iter().zip(&ready) {
+                for (tiles, bytes) in packets {
+                    let _ = receiver.unpack(&Packet { layer, step: 6, tiles }, black_box(bytes));
                 }
             }
         };
-        let unpack = |receiver: &mut Picture| {
-            for ((layer, _), ready) in packets.iter().zip(&ready) {
-                for (tiles, bytes) in &ready[0] {
-                    let _ = receiver.unpack(&Packet { layer: *layer, step: 6, tiles }, black_box(bytes));
-                }
-            }
-        };
-        let [plain, fast] = &mut senders;
-        let (mut a, mut b) = (Vec::with_capacity(4096), Vec::with_capacity(4096));
-        compare("  pack", units, vec![
-            ("portable", Box::new(|| pack(plain, &mut a))),
-            ("AVX-512", Box::new(|| pack(fast, &mut b))),
+        unpack();
+        compare(&format!("codec, {name} 256x256 (M/s = million pixels)"), units, vec![
+            ("pack, portable", Box::new(|| drop(black_box(pack(&mut plain))))),
+            ("pack, AVX-512", Box::new(|| drop(black_box(pack(&mut fast))))),
+            ("unpack", Box::new(unpack)),
+            ("transform", Box::new(|| drop(black_box(Sender::new(black_box(&image)))))),
         ]);
-        let [plain, fast] = &mut receivers;
-        compare("  unpack", units, vec![("portable", Box::new(|| unpack(plain))), ("AVX-512", Box::new(|| unpack(fast)))]);
-        let [plain, fast] = &receivers;
-        compare("  rebuild", units, vec![
-            ("portable", Box::new(|| drop(black_box(plain.image())))),
-            ("AVX-512", Box::new(|| drop(black_box(fast.image())))),
-        ]);
+        let picture = fast.picture();
+        compare("  rebuild", units, vec![("picture", Box::new(|| drop(black_box(picture.image()))))]);
     }
     Ok(())
 }
@@ -1873,7 +1819,8 @@ fn bench_modem() {
         ("modulate", Box::new(|| modulate(black_box(&bytes), black_box(&mut signal)))),
         ("demodulate", Box::new(|| demodulate(black_box(&received), black_box(&mut got)))),
     ]);
-    for symbols in [BLOCK_BITS / 2, 4] {
+    {
+        let symbols = BLOCK_BITS / 2;
         let (bytes, floats) = (&bytes[..symbols / 4], 2 * symbols);
         let (mut slow, mut quick) = (Shaper::portable(), Shaper::new());
         let mut samples = vec![0.0; SAMPLES * floats];

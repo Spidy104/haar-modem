@@ -1470,6 +1470,7 @@ pub mod codec {
     const ROWS: usize = 1 << 10;
     const FAR: u32 = 1 << 13;
     const NEVER: u32 = 200_000;
+
     const fn places<const SIZE: usize>(edges: [usize; CONTEXTS - 1]) -> [u8; SIZE] {
         let (mut out, mut i) = ([0; SIZE], 0);
         while i < SIZE * edges.len() {
@@ -1909,6 +1910,7 @@ pub mod codec {
                 *signs = (some, minus);
             }
         }
+
         fn base(&mut self, levels: &[i16]) {
             self.len = 64;
             let (mut near, mut state) = (Near::default(), 0);
@@ -2117,10 +2119,6 @@ pub mod codec {
             (self.state == 1 && self.bytes.is_empty()).then_some(())
         }
 
-        #[target_feature(enable = "avx512f,avx512vl,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
-        fn layer_fast(&mut self, kind: (Layer, &Tables), out: &mut [i16]) -> Option<()> {
-            self.layer(kind, out)
-        }
     }
 
     /// Dependent quantisation with four states (Schwarz et al. 2019): states 2 and 3 use odd levels.
@@ -2347,13 +2345,8 @@ pub mod codec {
             let (span, layer) = (packet.layer.span(), packet.layer);
             self.work.clear();
             self.work.resize(packet.tiles.len() * span.len(), 0);
-            let (mut reader, kind) = (Reader::new(bytes), (layer, &*TRAINED));
-            if self.fast {
-                // SAFETY: `fast` is only set when the CPU has every feature named on `layer_fast`.
-                unsafe { reader.layer_fast(kind, &mut self.work) }?;
-            } else {
-                reader.layer(kind, &mut self.work)?;
-            }
+            let mut reader = Reader::new(bytes);
+            reader.layer((layer, &TRAINED), &mut self.work)?;
             for (work, &tile) in self.work.chunks_exact(span.len()).zip(packet.tiles) {
                 self.levels[tile][span.clone()].copy_from_slice(work);
                 self.steps[tile][layer as usize] = Some(packet.step);
@@ -2434,20 +2427,10 @@ pub mod codec {
             }
         }
 
-        #[target_feature(enable = "avx512f,avx512vl,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
-        fn draw_fast(&self, pixels: &mut [u8]) {
-            self.draw(pixels);
-        }
-
         #[must_use]
         pub fn image(&self) -> Option<Image> {
             let mut pixels = vec![0; self.width * self.height];
-            if self.fast {
-                // SAFETY: `fast` is only set when the CPU has every feature named on `draw_fast`.
-                unsafe { self.draw_fast(&mut pixels) };
-            } else {
-                self.draw(&mut pixels);
-            }
+            self.draw(&mut pixels);
             Image::new(self.width, self.height, pixels)
         }
     }
@@ -2465,11 +2448,6 @@ pub mod codec {
         for (tile, out) in out.iter_mut().enumerate() {
             plane.runs(tile, |inside, at, length| out[inside..][..length].copy_from_slice(&plane.data[at..][..length]));
         }
-    }
-
-    #[target_feature(enable = "avx512f,avx512vl,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
-    fn transform_fast(image: &Image, across: usize, out: &mut [[f32; TILE * TILE]]) {
-        transform_all(image, across, out);
     }
 
     #[derive(Clone)]
@@ -2506,12 +2484,7 @@ pub mod codec {
         #[expect(clippy::unnecessary_wraps, reason = "keeps both constructors short")]
         fn build(image: &Image, picture: Picture) -> Option<Self> {
             let mut wanted = vec![[0.0; TILE * TILE]; picture.tiles()];
-            if picture.fast {
-                // SAFETY: `fast` is only set when the CPU has every feature named on `transform_fast`.
-                unsafe { transform_fast(image, picture.across, &mut wanted) };
-            } else {
-                transform_all(image, picture.across, &mut wanted);
-            }
+            transform_all(image, picture.across, &mut wanted);
             let work = Work {
                 targets: [[0; 768]; 4],
                 steps: [[[0; 4]; 48]; 4],
