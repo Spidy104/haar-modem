@@ -9,7 +9,7 @@ use haar_modem::image::{Image, PATTERNS, synthetic};
 use haar_modem::modem::{
     BLOCK_BITS, JOB_BITS, LEVEL, Link, add_noise, count_errors, demodulate, modulate, noise_level, tail_probability,
 };
-use haar_modem::packet::{self, HEADER_AT, Lost, PAYLOAD_AT, Plan, Receiver, Sent};
+use haar_modem::packet::{self, Code, HEADER_AT, Header, Lost, PAYLOAD_AT, Plan, Receiver, Sent};
 use haar_modem::rng::{Noise, Rng, normal};
 use haar_modem::sha256::{Sha256, hex};
 use haar_modem::wave::{DELAY, Matched, SAMPLES, Shaper};
@@ -365,7 +365,7 @@ fn side_by_side(shown: &[&Image]) -> Option<Image> {
     Image::new(shown.len() * width, height, (0..height).flat_map(row).collect())
 }
 
-const PLAN: Plan = Plan { tiles: [4, 4, 2], rates: [[Rate::Half; 4], [Rate::ThreeQuarters; 4], [Rate::ThreeQuarters; 4]], steps: [7; 3] };
+const PLAN: Plan = Plan { tiles: [4, 4, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::ThreeQuarters); 4], [Code::once(Rate::ThreeQuarters); 4]], steps: [7; 3] };
 const GROUPS: [(Layer, usize); 3] = [(Layer::Base, 4), (Layer::Middle, 4), (Layer::Fine, 2)];
 
 #[expect(clippy::cast_precision_loss, reason = "display only")]
@@ -384,13 +384,13 @@ fn send(name: &str, db: &str) -> Result<(), String> {
     let (got, raw) = (receiver.picture().image().ok_or("bad image")?, transmit(&image, db, 1).ok_or("bad image")?);
     let pixels = image.pixels().len() as f64;
     println!("{name}: {}x{} at Es/N0 {db} dB, timing known, planned for up to 0.5 symbols/pixel\n", image.width(), image.height());
-    println!("layer     code           tiles  step   packets arrived");
+    println!("layer     code          copies  tiles  step   packets arrived");
     for (i, layer) in Layer::ALL.into_iter().enumerate() {
         let of_layer = || sent.frames.iter().zip(&results).filter(|((_, h), _)| h.layer == layer);
         let good = of_layer().filter(|(_, r)| r.is_ok()).count();
         if let Some(((_, h), _)) = of_layer().next() {
-            let (rate, all) = (format!("{:?}", h.rate), of_layer().count());
-            println!("{:<9} {rate:<13} {:>6} {:>5} {good:>9} of {all}", format!("{layer:?}"), h.each, plan.steps[i]);
+            let (rate, copies, all) = (format!("{:?}", h.rate), plan.codes[i][0].copies, of_layer().count());
+            println!("{:<9} {rate:<13} {copies:>6} {:>6} {:>5} {good:>9} of {all}", format!("{layer:?}"), h.each, plan.steps[i]);
         } else {
             println!("{:<9} not sent", format!("{layer:?}"));
         }
@@ -410,8 +410,8 @@ fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, u32)) -> Option<f
     let mut hiss = vec![0.0; clean.len()];
     let mut total = 0.0;
     for seed in 0..seeds {
-        let (mut line, mut fades) = (clean.clone(), Rng::new(41, seed.into()));
-        Noise::new(40, seed.into()).fill(&mut hiss);
+        let (mut line, mut fades) = (clean.clone(), Rng::new(51, seed.into()));
+        Noise::new(50, seed.into()).fill(&mut hiss);
         for (at, header) in &sent.frames {
             let part = 2 * at..2 * (at + header.symbols());
             let db = match air {
@@ -1226,7 +1226,7 @@ fn check_packets() -> Result<(), String> {
         let image = synthetic(PATTERNS[round % 8].1, width, height).ok_or("bad image")?;
         let mut any = || u8::try_from(r.below(16)).unwrap_or(0);
         let tiles = [0; 3].map(|_: u8| 1 << (any() % 6));
-        let plan = Plan { tiles, rates: [0; 3].map(|_: u8| [Rate::ALL[usize::from(any()) % 5]; 4]), steps: [0; 3].map(|_: u8| any()) };
+        let plan = Plan { tiles, codes: [0; 3].map(|_: u8| [Code::once(Rate::ALL[usize::from(any()) % 5]); 4]), steps: [0; 3].map(|_: u8| any()) };
         let number = any();
         let sent = packet::send(&image, number, &plan).ok_or("the picture was refused")?;
         let line = channel(sent.stream.bytes(), f64::INFINITY, 1);
@@ -1274,9 +1274,45 @@ fn check_packets() -> Result<(), String> {
     ensure(kinds == [0, 4_398, 6_243, 33_397, 15_962, 0], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
     ensure(full.picture().image() == whole, "and none of them changed the picture")?;
 
+    for (db, copies, fading) in [(0.0, 2, false), (-1.0, 3, false), (5.0, 2, true), (5.0, 3, true)] {
+        let [lost, planned] = copies_lost(&image, copies, (db, fading)).ok_or("bad image")?;
+        let what = if fading { "fading around" } else { "steady noise at" };
+        let text = format!("{copies} added copies, {what} {db} dB: {lost:.2}% lost, the chooser expects {planned:.2}%");
+        ensure((lost - planned).abs() < 1.5, &text)?;
+    }
+
     let lost = header_failures(0.0, 100_000);
     ensure(lost < 1_000, &format!("the header survives 0 dB: {lost} of 100,000 lost"))?;
     check_holes()
+}
+
+/// The share of packets lost for good when everything is sent `copies` times, and the chooser's guess, in percent.
+#[expect(clippy::cast_precision_loss, reason = "a few thousand packets")]
+fn copies_lost(image: &Image, copies: u8, (db, fading): (f64, bool)) -> Option<[f64; 2]> {
+    let plan = Plan { tiles: [2, 0, 0], codes: [[Code { rate: Rate::Half, copies }; 4]; 3], steps: [7; 3] };
+    let sent = packet::send(image, 0, &plan)?;
+    let (clean, starts) = (clean_line(&sent.stream), sent.starts());
+    let count = starts.len() / usize::from(copies);
+    let fades = if fading { choose::fades(db) } else { vec![db] };
+    let strengths = choose::strengths(&fades, copies);
+    let guess = |&(_, h): &(usize, Header)| strengths.iter().map(|&(db, chance)| chance * choose::loss(h.rate, usize::from(h.bytes) + 2, db)).sum::<f64>();
+    let planned = sent.frames[..count].iter().map(guess).sum::<f64>() / count as f64;
+    let lost = count_on_all_threads(|stream| {
+        let (mut r, mut noise, mut hiss) = (Rng::new(27, stream), Noise::new(28, stream), vec![0.0; clean.len()]);
+        let once = |_: u32| {
+            let mut line = clean.clone();
+            noise.fill(&mut hiss);
+            for (at, header) in &sent.frames {
+                let part = 2 * at..2 * (at + header.symbols());
+                add_noise(&mut line[part.clone()], &hiss[part], noise_level(fades[r.below(fades.len())]));
+            }
+            let Some(mut receiver) = Receiver::new(image.width(), image.height(), 0) else { return u64::MAX };
+            let results = receiver.receive_all(&line, &starts);
+            (0..count).filter(|i| results.iter().skip(*i).step_by(count).all(Result::is_err)).count() as u64
+        };
+        (0..20).map(once).sum()
+    });
+    Some([100.0 * lost as f64 / (320 * count) as f64, 100.0 * planned])
 }
 
 fn header_failures(db: f64, count: u64) -> u64 {

@@ -1,4 +1,4 @@
-use haar_modem::choose::{Air, Protection, Study, loss};
+use haar_modem::choose::{Air, Protection, Study, fades, loss, strengths};
 use haar_modem::codec::{Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, Tables};
 use haar_modem::coding::{LANES, LONGEST, Rate, Stream, Viterbi, crc16, encode, encode_portable, scramble, soften};
 use haar_modem::fetch::{Error, Failure, Item, Job, Outcome, curl_command, fetch_one, run_curl, validate};
@@ -7,7 +7,7 @@ use haar_modem::image::{Image, PATTERNS, Pattern, synthetic};
 use haar_modem::modem::{
     BLOCK_BITS, JOB_BITS, LEVEL, Link, add_noise, count_errors, demodulate, modulate, noise_level, tail_probability,
 };
-use haar_modem::packet::{HEADER_AT, Header, Lost, PAYLOAD_AT, Plan, Receiver, send};
+use haar_modem::packet::{Code, HEADER_AT, Header, Lost, PAYLOAD_AT, Plan, Receiver, send};
 use haar_modem::rng::{BLOCK, Noise, Rng, normal};
 use haar_modem::sha256::{Sha256, hex};
 use haar_modem::wave::{DELAY, Matched, SAMPLES, Shaper, TAPS, pulse};
@@ -797,7 +797,8 @@ fn groups_cover_every_tile_once_and_never_touch() {
 
 #[test]
 fn receiver_names_every_way_a_packet_can_fail() {
-    let plan = Plan { tiles: [4, 1, 2], rates: [[Rate::Half; 4], [Rate::ThreeQuarters; 4], [Rate::SevenEighths, Rate::Half, Rate::TwoThirds, Rate::FiveSixths]], steps: [9; 3] };
+    let fine = [Rate::SevenEighths, Rate::Half, Rate::TwoThirds, Rate::FiveSixths].map(Code::once);
+    let plan = Plan { tiles: [4, 1, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::ThreeQuarters); 4], fine], steps: [9; 3] };
     let (width, height) = if cfg!(miri) { (32, 9) } else { (40, 33) };
     let image = synthetic(PATTERNS[7].1, width, height).unwrap();
     let sent = send(&image, 33, &plan).unwrap();
@@ -825,9 +826,49 @@ fn receiver_names_every_way_a_packet_can_fail() {
 }
 
 #[test]
+fn copies_add_up_and_one_good_copy_is_always_enough() {
+    let (width, height) = if cfg!(miri) { (32, 9) } else { (64, 32) };
+    let image = synthetic(PATTERNS[7].1, width, height).unwrap();
+    let plan = Plan { tiles: [2, 0, 0], codes: [[Code { rate: Rate::TwoThirds, copies: 3 }; 4]; 3], steps: [3; 3] };
+    let sent = send(&image, 0, &plan).unwrap();
+    let (starts, header) = (sent.starts(), sent.frames[0].1);
+    assert!(starts.len() == 3 && sent.frames.iter().all(|(_, h)| *h == header));
+    let mut clean = vec![0.0; 8 * sent.stream.bytes().len()];
+    modulate(sent.stream.bytes(), &mut clean);
+    let whole = |at: usize| 2 * starts[at]..2 * (starts[at] + header.symbols());
+    let mut want = Receiver::new(width, height, 0).unwrap();
+    assert_eq!(want.receive(&clean), Ok(header));
+    for alive in 0..if cfg!(miri) { 2 } else { 8 } {
+        let (mut silent, mut lies) = (clean.clone(), clean.clone());
+        for copy in (0..3).filter(|copy| alive >> copy & 1 == 0) {
+            silent[whole(copy)].fill(0.0);
+            lies[whole(copy)][PAYLOAD_AT..].iter_mut().for_each(|v| *v *= -5.0);
+            lies[whole(copy)][PAYLOAD_AT..][..4].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX]);
+        }
+        for (line, hurt) in [(silent, Lost::Header), (lies, Lost::Payload(header))] {
+            let mut receiver = Receiver::new(width, height, 0).unwrap();
+            let results = receiver.receive_all(&line, &starts);
+            if alive == 0 {
+                assert_eq!(results, [Err(hurt); 3]);
+            } else {
+                let fine = |copy: usize| alive >> copy & 1 == 1 || hurt != Lost::Header;
+                assert!((0..3).all(|copy| results[copy] == if fine(copy) { Ok(header) } else { Err(hurt) }), "{alive}: {results:?}");
+                assert_eq!(receiver.picture().image(), want.picture().image());
+            }
+        }
+    }
+    let other = send(&image, 0, &Plan { steps: [9; 3], ..plan }).unwrap();
+    let mut both = clean.clone();
+    both.extend(other.stream.bytes().iter().flat_map(|b| (0..8).map(move |i| if b >> i & 1 == 1 { -LEVEL } else { LEVEL })));
+    let starts = [starts[0], clean.len() / 2, starts[1]];
+    let got = Receiver::new(width, height, 0).unwrap().receive_all(&both, &starts);
+    assert_eq!(got, [Ok(header), Ok(other.frames[0].1), Ok(header)], "different headers are never added up");
+}
+
+#[test]
 fn loud_pictures_get_smaller_packets_then_coarser_steps_and_huge_ones_are_refused() {
     let (side, step) = if cfg!(miri) { (32, 6) } else { (64, 0) };
-    let plan = Plan { tiles: [4, 4, 32], rates: [[Rate::Half; 4]; 3], steps: [step; 3] };
+    let plan = Plan { tiles: [4, 4, 32], codes: [[Code::once(Rate::Half); 4]; 3], steps: [step; 3] };
     let mut r = Rng::new(8, 8);
     let noisy = Image::new(side, side, (0..side * side).map(|_| if r.below(2) == 0 { 0 } else { 255 }).collect()).unwrap();
     let sent = send(&noisy, 0, &plan).unwrap();
@@ -845,6 +886,12 @@ fn loud_pictures_get_smaller_packets_then_coarser_steps_and_huge_ones_are_refuse
 #[test]
 #[cfg_attr(miri, ignore = "Miri nudges exp, and there's no unsafe code here")]
 fn loss_formula_stays_a_probability_and_moves_the_right_way() {
+    for fades in [vec![2.0], vec![f64::INFINITY], vec![f64::NEG_INFINITY], fades(5.0)] {
+        for copies in 1..=3 {
+            let all = strengths(&fades, copies);
+            assert!((all.iter().map(|s| s.1).sum::<f64>() - 1.0).abs() < 1e-6 && all.iter().all(|s| !s.0.is_nan() && s.1 >= 0.0));
+        }
+    }
     for rate in Rate::ALL {
         assert_eq!((loss(rate, 100, f64::INFINITY), loss(rate, 100, f64::NEG_INFINITY)), (0.0, 1.0));
         for bytes in [6, 50, 512] {
@@ -872,10 +919,10 @@ fn chosen_plans_fit_their_budget_and_keep_their_promise() {
                 let used = || (0..3).filter(|&i| plan.tiles[i] > 0);
                 assert!(used().next().is_none_or(|first| first == 0), "details without a base are useless");
                 if protection != Protection::Unequal {
-                    assert!(used().all(|i| plan.rates[i] == plan.rates[0]));
+                    assert!(used().all(|i| plan.codes[i] == plan.codes[0]));
                 }
                 if protection != Protection::Mixed {
-                    assert!(plan.rates.iter().all(|r| *r == [r[0]; 4]));
+                    assert!(plan.codes.iter().all(|r| *r == [r[0]; 4]));
                 }
                 if protection == Protection::Flat {
                     assert!(used().all(|i| plan.tiles[i] == plan.tiles[0]));

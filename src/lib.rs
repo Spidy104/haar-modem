@@ -3161,9 +3161,12 @@ pub mod coding {
 
 pub mod packet {
     #![expect(clippy::cast_possible_truncation, reason = "header fields are cut out of a 32-bit word")]
+    #![expect(clippy::cast_precision_loss, reason = "a packet has few symbols")]
+    #![expect(clippy::suboptimal_flops, reason = "without FMA, `mul_add` is a slow library call")]
     use crate::codec::{Layer, Packet, Picture, STEPS, Sender};
     use crate::coding::{self, LANES, Rate, Stream, Viterbi, crc16, encode, soften};
     use crate::image::Image;
+    use crate::modem::LEVEL;
 
     /// The most tiles a picture may have.
     pub const MOST: usize = 1 << 10;
@@ -3242,12 +3245,26 @@ pub mod packet {
         }
     }
 
+    /// How strongly a packet is protected.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Code {
+        pub rate: Rate,
+        pub copies: u8,
+    }
+
+    impl Code {
+        #[must_use]
+        pub const fn once(rate: Rate) -> Self {
+            Self { rate, copies: 1 }
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     pub struct Plan {
         /// Tiles per packet for each layer: powers of two, up to `MOST`, or 0 to leave the layer out.
         pub tiles: [u16; 3],
-        /// Packets of a layer take turns through its four rates.
-        pub rates: [[Rate; 4]; 3],
+        /// Packets of a layer take turns through its four codes.
+        pub codes: [[Code; 4]; 3],
         pub steps: [u8; 3],
     }
 
@@ -3264,7 +3281,7 @@ pub mod packet {
         }
     }
 
-    fn write(header: Header, payload: &mut Vec<u8>, sent: &mut Sent) {
+    fn write(header: Header, payload: &[u8], sent: &mut Sent) {
         let out = &mut sent.stream;
         sent.frames.push((out.len() / 2, header));
         out.push(DOUBLED as u64, 64);
@@ -3272,11 +3289,12 @@ pub mod packet {
         let ([a, b, c, d], [low, high]) = (header.pack(), crc16(&header.pack()).to_le_bytes());
         encode(&[a, b, c, d, low, high], Rate::Half, out);
         encode(&[a, b, c, d, low, high], Rate::Half, out);
-        payload.extend(crc16(payload).to_le_bytes());
         encode(payload, header.rate, out);
         out.push(0, out.len() % 2);
     }
 
+    /// A layer's extra copies follow once the whole layer has been sent, so that copies sit far apart.
+    ///
     /// Layers whose packets would be too long get smaller packets, then coarser steps once a packet holds one tile.
     ///
     /// `None` if the picture is empty or has more than `MOST` tiles, or if the plan's sizes aren't powers of two or 0.
@@ -3293,7 +3311,7 @@ pub mod packet {
             'smaller: loop {
                 packets.clear();
                 for group in 0..count.div_ceil(each.into()) as u16 {
-                    let rate = plan.rates[i][usize::from(group) % 4];
+                    let Code { rate, copies } = plan.codes[i][usize::from(group) % 4];
                     let mut header = Header { layer, rate, each, group, bytes: 0, step: plan.steps[i], image: number % 16 };
                     header.tiles(sender.picture(), &mut tiles)?;
                     let mut payload = Vec::with_capacity(LONGEST + 2);
@@ -3308,12 +3326,15 @@ pub mod packet {
                         sender.pack(&Packet { layer, step: header.step, tiles: &tiles }, &mut payload)?;
                     }
                     header.bytes = payload.len() as u16;
-                    packets.push((header, payload));
+                    payload.extend(crc16(&payload).to_le_bytes());
+                    packets.push((header, payload, copies));
                 }
                 break;
             }
-            for (header, payload) in &mut packets {
-                write(*header, payload, &mut sent);
+            for copy in 0..packets.iter().map(|p| p.2).max().unwrap_or(0) {
+                for (header, payload, _) in packets.iter().filter(|p| p.2 > copy) {
+                    write(*header, payload, &mut sent);
+                }
             }
         }
         Some(sent)
@@ -3328,20 +3349,48 @@ pub mod packet {
         Codec(Header),
     }
 
+    /// A packet whose header was read: the header as a number, the header, and which start it came from.
+    type Found = (u32, Header, usize);
+
+    /// The signs of everything the receiver knows once it has read the header.
+    fn known(header: Header) -> [f32; PAYLOAD_AT] {
+        let mut sent = Sent::default();
+        write(header, &[], &mut sent);
+        let bits = sent.stream.bytes();
+        core::array::from_fn(|i| if bits[i / 8] >> (i % 8) & 1 == 1 { -1.0 } else { 1.0 })
+    }
+
+    /// Keeps one broken value from ruining a sum.
+    const fn tame(value: f32) -> f32 {
+        value.max(-8.0).min(8.0)
+    }
+
+    /// The best weight for a copy, which is its strength over its noise, and its strength.
+    fn weigh(heard: &[f32], signs: &[f32; PAYLOAD_AT]) -> (f32, f32) {
+        let (along, energy) = heard.iter().zip(signs).fold((0.0, 0.0), |(along, energy), (&value, sign)| {
+            let value = tame(value);
+            (along + value * sign, energy + value * value)
+        });
+        let (level, energy) = ((along / PAYLOAD_AT as f32).max(1e-3), energy / PAYLOAD_AT as f32);
+        (level / (energy - level * level).max(1e-3 * energy).max(1e-9), level)
+    }
+
     pub struct Receiver {
         picture: Picture,
         image: u8,
         viterbi: Viterbi,
         soft: Vec<i8>,
         payloads: Vec<[u8; LONGEST + 2]>,
+        total: Vec<f32>,
         tiles: Vec<usize>,
     }
 
     impl Receiver {
         #[must_use]
         pub fn new(width: usize, height: usize, number: u8) -> Option<Self> {
-            let (picture, soft) = (Picture::blank(width, height)?, vec![0; Rate::Half.coded_bits(LONGEST + 2)]);
-            Some(Self { picture, image: number % 16, viterbi: Viterbi::default(), soft, payloads: Vec::new(), tiles: Vec::new() })
+            let (picture, longest) = (Picture::blank(width, height)?, Rate::Half.coded_bits(LONGEST + 2));
+            let (soft, total) = (vec![0; longest], vec![0.0; longest]);
+            Some(Self { picture, image: number % 16, viterbi: Viterbi::default(), soft, payloads: Vec::new(), total, tiles: Vec::new() })
         }
 
         #[must_use]
@@ -3374,9 +3423,7 @@ pub mod packet {
             Ok(header)
         }
 
-        /// Receives the packets that start at the symbols in `starts`, eight at a time. The picture only
-        /// changes for packets that pass every check, in the order given.
-        pub fn receive_all(&mut self, received: &[f32], starts: &[usize]) -> Vec<Result<Header, Lost>> {
+        fn headers(&mut self, received: &[f32], starts: &[usize]) -> Vec<Result<Header, Lost>> {
             let mut results = vec![Err(Lost::Short); starts.len()];
             for (starts, results) in starts.chunks(LANES).zip(results.chunks_mut(LANES)) {
                 for (&start, result) in starts.iter().zip(&mut *results) {
@@ -3393,24 +3440,76 @@ pub mod packet {
                     *result = self.header(lane);
                 }
             }
-            let coded = |i: usize, h: Header| received[2 * starts[i] + PAYLOAD_AT..].get(..h.rate.coded_bits(usize::from(h.bytes) + 2));
-            let mut order: Vec<_> = results.iter().enumerate().filter_map(|(i, r)| r.ok().map(|h| (h.bytes, i, h))).collect();
-            order.sort_unstable_by_key(|&(bytes, i, _)| (bytes, i));
-            order.retain(|&(_, i, h)| coded(i, h).is_some() || { results[i] = Err(Lost::Short); false });
-            self.payloads.resize(self.payloads.len().max(starts.len()), [0; LONGEST + 2]);
-            for batch in order.chunks(LANES) {
-                for &(bytes, i, header) in batch {
-                    self.load(coded(i, header).unwrap_or(&[]), header.rate, usize::from(bytes) + 2);
+            results
+        }
+
+        /// Decodes every group of copies into the payload of its first member.
+        fn payloads(&mut self, (received, starts): (&[f32], &[usize]), groups: &[&[Found]]) {
+            for batch in groups.chunks(LANES) {
+                for &copies in batch {
+                    let (_, header, first) = copies[0];
+                    let bytes = usize::from(header.bytes) + 2;
+                    let count = header.rate.coded_bits(bytes);
+                    let coded = |i: usize| &received[2 * starts[i] + PAYLOAD_AT..][..count];
+                    if copies.len() == 1 {
+                        self.load(coded(first), header.rate, bytes);
+                        continue;
+                    }
+                    self.total[..count].fill(0.0);
+                    let signs = known(header);
+                    let mut strength = 0.0;
+                    for &(_, _, i) in copies {
+                        let (weight, level) = weigh(&received[2 * starts[i]..][..PAYLOAD_AT], &signs);
+                        strength += weight * level;
+                        self.total.iter_mut().zip(coded(i)).for_each(|(sum, value)| *sum += weight * tame(*value));
+                    }
+                    self.total[..count].iter_mut().for_each(|sum| *sum *= LEVEL / strength);
+                    soften(&self.total[..count], &mut self.soft[..count]);
+                    self.viterbi.load(&self.soft[..count], header.rate, bytes);
                 }
                 self.viterbi.run();
-                for (lane, &(bytes, i, _)) in batch.iter().enumerate() {
-                    self.viterbi.read(lane, &mut self.payloads[i][..usize::from(bytes) + 2]);
+                for (lane, copies) in batch.iter().enumerate() {
+                    let (_, header, first) = copies[0];
+                    self.viterbi.read(lane, &mut self.payloads[first][..usize::from(header.bytes) + 2]);
                 }
             }
+        }
+
+        /// Receives the packets that start at the symbols in `starts`, eight at a time. Packets with equal headers
+        /// are copies and get added up. The picture only changes for packets that pass every check, in the order given.
+        pub fn receive_all(&mut self, received: &[f32], starts: &[usize]) -> Vec<Result<Header, Lost>> {
+            let mut results = self.headers(received, starts);
+            let mut found: Vec<Found> = Vec::with_capacity(starts.len());
             for (i, result) in results.iter_mut().enumerate() {
-                if let Ok(header) = *result {
+                let Ok(header) = *result else { continue };
+                if 2 * (starts[i] + header.symbols()) - header.rate.coded_bits(usize::from(header.bytes) + 2) % 2 > received.len() {
+                    *result = Err(Lost::Short);
+                } else {
+                    found.push((u32::from_le_bytes(header.pack()), header, i));
+                }
+            }
+            found.sort_unstable_by_key(|&(key, header, i)| (header.bytes, key, i));
+            let groups: Vec<&[Found]> = found.chunk_by(|a, b| a.0 == b.0).collect();
+            self.payloads.resize(self.payloads.len().max(starts.len()), [0; LONGEST + 2]);
+            self.payloads((received, starts), &groups);
+            let good = |me: &Self, &(_, header, i): &Found| crc16(&me.payloads[i][..usize::from(header.bytes) + 2]) == 0;
+            // A copy with a clean header and a wrecked payload can spoil the sum, so then each gets its own try.
+            let alone: Vec<&[Found]> = groups.iter().filter(|g| g.len() > 1 && !good(self, &g[0])).flat_map(|g| g.chunks(1)).collect();
+            self.payloads((received, starts), &alone);
+            let mut first: Vec<usize> = (0..starts.len()).collect();
+            for group in groups {
+                let best = group.iter().find(|one| good(self, one)).unwrap_or(&group[0]).2;
+                self.payloads[group[0].2] = self.payloads[best];
+                for one in group {
+                    first[one.2] = group[0].2;
+                }
+            }
+            for i in 0..starts.len() {
+                if first[i] < i {
+                    results[i] = results[first[i]];
+                } else if let Ok(header) = results[i] {
                     let payload = self.payloads[i];
-                    *result = self.deliver(header, &payload[..usize::from(header.bytes) + 2]);
+                    results[i] = self.deliver(header, &payload[..usize::from(header.bytes) + 2]);
                 }
             }
             results
@@ -3433,11 +3532,20 @@ pub mod choose {
     use crate::codec::{Layer, Packet, Picture, STEPS, Sender, TILE};
     use crate::coding::Rate;
     use crate::image::Image;
-    use crate::packet::{Header, LONGEST, PAYLOAD_AT, Plan, Sent, send};
+    use crate::packet::{Code, Header, LONGEST, PAYLOAD_AT, Plan, Sent, send};
     use crate::rng::Rng;
 
     const SIZES: [u16; 5] = [1, 2, 4, 8, 16];
     const MIDDLING: u8 = 6;
+    /// Every kind of protection on offer: each rate, sent one to three times.
+    const CODES: [Code; 15] = {
+        let (mut out, mut i) = ([Code::once(Rate::Half); 15], 0);
+        while i < 15 {
+            out[i] = Code { rate: Rate::ALL[i / 3], copies: 1 + i as u8 % 3 };
+            i += 1;
+        }
+        out
+    };
     const HOLES: [f64; 4] = [0.125, 0.25, 0.5, 1.0];
     /// Fitted to simulated losses: below the first number of dB everything is lost. Above it, the packet fails with
     /// chance `1 - exp(-(bits + a) * exp(b + c x + d x^2 + e x^3))` at `x` dB. `check` compares this with the decoder.
@@ -3460,8 +3568,40 @@ pub mod choose {
         -(-(8.0 * bytes as f64 + extra) * log.exp()).exp_m1()
     }
 
-    fn packet_loss(rate: Rate, bytes: usize, db: f64) -> f64 {
-        1.0 - (1.0 - loss(rate, (bytes + 2).max(6), db)) * (1.0 - loss(Rate::Half, 6, db + 3.01))
+    /// 64 equally likely strengths, in dB, of a signal that fades (Rayleigh) around `db`.
+    #[must_use]
+    pub fn fades(db: f64) -> Vec<f64> {
+        (0..64).map(|i| db + 10.0 * (-(1.0 - (f64::from(i) + 0.5) / 64.0).ln()).log10()).collect()
+    }
+
+    /// The signal strengths, in dB, that copies whose headers arrive can add up to, with the chance of each.
+    /// Every copy gets one of `fades`, all equally likely.
+    #[must_use]
+    pub fn strengths(fades: &[f64], copies: u8) -> Vec<(f64, f64)> {
+        const FINE: f64 = 8.0;
+        let share = 1.0 / fades.len() as f64;
+        let mut all = vec![(f64::NEG_INFINITY, 1.0)];
+        for copy in 0..copies {
+            let mut next = Vec::with_capacity(all.len() * (fades.len() + 1));
+            for &(so_far, chance) in &all {
+                for &db in fades {
+                    let heard = 1.0 - loss(Rate::Half, 6, db + 3.01);
+                    let sum = if so_far < -99.0 { db } else { 10.0 * (10f64.powf(so_far / 10.0) + 10f64.powf(db / 10.0)).log10() };
+                    next.push((so_far, chance * share * (1.0 - heard)));
+                    next.push((sum, chance * share * heard));
+                }
+            }
+            if copy > 0 {
+                for (db, _) in &mut next {
+                    *db = (*db * FINE).round() / FINE;
+                }
+            }
+            next.sort_by(|a, b| a.0.total_cmp(&b.0));
+            next.dedup_by(|b, a| a.0.total_cmp(&b.0).is_eq() && { a.1 += b.1; true });
+            all = next;
+        }
+        all.retain(|n| n.1 > 1e-12);
+        all
     }
 
     /// What the sender knows about the noise, as Es/N0 in dB.
@@ -3476,13 +3616,13 @@ pub mod choose {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Protection {
-        /// One code rate and one packet size for everything.
+        /// One code and one packet size for everything.
         Flat,
-        /// One code rate for everything.
+        /// One code for everything: the same rate and the same number of copies.
         Equal,
-        /// Two rates shared out the same way in every layer, whatever it's worth.
+        /// Two codes shared out the same way in every layer, whatever it's worth.
         Mixed,
-        /// Each layer gets its own rate.
+        /// Each layer gets its own code.
         Unequal,
     }
 
@@ -3491,7 +3631,7 @@ pub mod choose {
         air: f64,
         error: f64,
         tiles: u16,
-        rates: [Rate; 4],
+        codes: [Code; 4],
         step: u8,
     }
 
@@ -3577,8 +3717,8 @@ pub mod choose {
             Some(Self { picture: sender.picture().clone(), pixels, blank, bytes, shared, errors, holes })
         }
 
-        fn choices(&self, layer: Layer, losses: &[Vec<[f64; 5]>], cycles: &[[Rate; 4]]) -> Vec<Vec<Choice>> {
-            let mut out = vec![vec![Choice { air: 0.0, error: 0.0, tiles: 0, rates: [Rate::Half; 4], step: 0 }]; cycles.len()];
+        fn choices(&self, layer: Layer, losses: &[Vec<[f64; CODES.len()]>], cycles: &[[usize; 4]]) -> Vec<Vec<Choice>> {
+            let mut out = vec![vec![Choice { air: 0.0, error: 0.0, tiles: 0, codes: [CODES[0]; 4], step: 0 }]; cycles.len()];
             let (tiles, layer_at) = (self.picture.tiles(), layer as usize);
             let mut group = Vec::new();
             for step in 0..STEPS {
@@ -3593,8 +3733,8 @@ pub mod choose {
                 };
                 let all = (0..tiles).map(gain).sum::<f64>();
                 'size: for each in SIZES {
-                    let mut air = [[0.0; 5]; 4];
-                    let mut lost = vec![[[Harm::default(); 5]; 4]; losses.len()];
+                    let mut air = [[0.0; CODES.len()]; 4];
+                    let mut lost = vec![[[Harm::default(); CODES.len()]; 4]; losses.len()];
                     for number in 0..tiles.div_ceil(each.into()) {
                         let Ok(place) = u16::try_from(number) else { return out };
                         let header = Header { layer, rate: Rate::Half, each, group: place, bytes: 0, step, image: 0 };
@@ -3603,19 +3743,20 @@ pub mod choose {
                         let Some(bytes) = (0..=LONGEST).nth(bytes.round() as usize) else { continue 'size };
                         let share = group.len() as f64 / tiles as f64;
                         let harm = group.iter().fold(Harm::default(), |sum, &tile| sum.plus(1.0, &Harm { share: 0.0, at: harm(tile) }));
-                        for (i, rate) in Rate::ALL.into_iter().enumerate() {
-                            air[number % 4][i] += (PAYLOAD_AT / 2 + rate.coded_bits(bytes + 2).div_ceil(2)) as f64 / self.pixels;
+                        for (i, Code { rate, copies }) in CODES.into_iter().enumerate() {
+                            let symbols = PAYLOAD_AT / 2 + rate.coded_bits(bytes + 2).div_ceil(2);
+                            air[number % 4][i] += f64::from(copies) * symbols as f64 / self.pixels;
                             for (lost, losses) in lost.iter_mut().zip(losses) {
                                 let lost = &mut lost[number % 4][i];
                                 *lost = lost.plus(losses[bytes][i], &Harm { share, ..harm });
                             }
                         }
                     }
-                    for (out, &rates) in out.iter_mut().zip(cycles) {
-                        let turns = || rates.into_iter().map(|rate| rate as usize).enumerate();
-                        let hurt = lost.iter().map(|lost| turns().fold(Harm::default(), |sum, (i, rate)| sum.plus(1.0, &lost[i][rate])).total());
+                    for (out, &cycle) in out.iter_mut().zip(cycles) {
+                        let turns = || cycle.into_iter().enumerate();
+                        let hurt = lost.iter().map(|lost| turns().fold(Harm::default(), |sum, (i, code)| sum.plus(1.0, &lost[i][code])).total());
                         let error = hurt.sum::<f64>() / losses.len() as f64 - all;
-                        out.push(Choice { air: turns().map(|(i, rate)| air[i][rate]).sum(), error, tiles: each, rates, step });
+                        out.push(Choice { air: turns().map(|(i, code)| air[i][code]).sum(), error, tiles: each, codes: cycle.map(|code| CODES[code]), step });
                     }
                 }
             }
@@ -3625,19 +3766,22 @@ pub mod choose {
         /// The plan with the least expected error that fits in `budget` symbols per pixel.
         #[must_use]
         pub fn plan(&self, air: Air<'_>, budget: f64, protection: Protection) -> Plan {
-            let table = |chance: &dyn Fn(Rate, usize) -> f64| (0..=LONGEST).map(|bytes| Rate::ALL.map(|r| chance(r, bytes))).collect::<Vec<_>>();
-            let losses = match air {
-                Air::Known(db) => vec![table(&|rate, bytes| packet_loss(rate, bytes, db))],
-                Air::Unsure(all) => all.iter().map(|&db| table(&|rate, bytes| packet_loss(rate, bytes, db))).collect(),
-                Air::Fading(db) => {
-                    let fades: Vec<f64> = (0..64).map(|i| db + 10.0 * (-(1.0 - (f64::from(i) + 0.5) / 64.0).ln()).log10()).collect();
-                    vec![table(&|rate, bytes| fades.iter().map(|&db| packet_loss(rate, bytes, db)).sum::<f64>() / 64.0)]
-                }
+            let table = |fades: &[f64]| {
+                let by_copies = [1, 2, 3].map(|copies| strengths(fades, copies));
+                let chance = |Code { rate, copies }: Code, bytes: usize| {
+                    by_copies[usize::from(copies) - 1].iter().map(|&(db, chance)| chance * loss(rate, (bytes + 2).max(6), db)).sum::<f64>()
+                };
+                (0..=LONGEST).map(|bytes| CODES.map(|code| chance(code, bytes))).collect::<Vec<_>>()
             };
-            let mut cycles: Vec<[Rate; 4]> = Rate::ALL.map(|r| [r; 4]).to_vec();
+            let losses = match air {
+                Air::Known(db) => vec![table(&[db])],
+                Air::Unsure(all) => all.iter().map(|&db| table(&[db])).collect(),
+                Air::Fading(db) => vec![table(&fades(db))],
+            };
+            let mut cycles: Vec<[usize; 4]> = (0..CODES.len()).map(|code| [code; 4]).collect();
             if protection == Protection::Mixed {
-                for (i, a) in Rate::ALL.into_iter().enumerate() {
-                    cycles.extend(Rate::ALL[i + 1..].iter().flat_map(|&b| [[a, b, b, b], [a, b, a, b], [a, a, b, a]]));
+                for a in 0..CODES.len() {
+                    cycles.extend((a + 1..CODES.len()).flat_map(|b| [[a, b, b, b], [a, b, a, b], [a, a, b, a]]));
                 }
             }
             let mut options = Layer::ALL.map(|layer| self.choices(layer, &losses, &cycles));
@@ -3661,7 +3805,7 @@ pub mod choose {
                     }
                 }
             }
-            Plan { tiles: best.map(|c| c.tiles), rates: best.map(|c| c.rates), steps: best.map(|c| c.step) }
+            Plan { tiles: best.map(|c| c.tiles), codes: best.map(|c| c.codes), steps: best.map(|c| c.step) }
         }
 
         /// Plans and sends the picture, planning again with less room until the real packets fit the budget.
