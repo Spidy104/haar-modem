@@ -383,10 +383,8 @@ fn send(name: &str, db: &str) -> Result<(), String> {
         return Err("Es/N0 must be a number".into());
     }
     let image = find_image(name)?;
-    let study = Study::new(&image).ok_or("bad image")?;
-    let (plan, sent) = study
-        .send(&image, (Air::Known(db), 0.5), Protection::Unequal)
-        .ok_or("this picture has more than 1,024 tiles, too many for a header to number")?;
+    let study = Study::new(&image).ok_or("this picture has more than 1,024 tiles, too many for a header to number")?;
+    let (plan, sent) = study.send(&image, (Air::Known(db), 0.5), Protection::Unequal).ok_or("no plan can send this picture")?;
     let mut receiver = Receiver::new(image.width(), image.height(), 0).ok_or("bad image")?;
     let air = Burst { at: 1_234.56, phase: 0.3, strength: 1.0 };
     let mut recording = vec![0.0; 8 * (sent.stream.len() / 2 + 1_000)];

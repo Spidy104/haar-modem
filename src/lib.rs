@@ -2329,6 +2329,7 @@ pub mod codec {
         transform_all(image, across, out);
     }
 
+    #[derive(Clone)]
     struct Work {
         targets: [[i32; 768]; 4],
         steps: [[[u32; 4]; 48]; 4],
@@ -2339,6 +2340,7 @@ pub mod codec {
         coded: Vec<Coded>,
     }
 
+    #[derive(Clone)]
     pub struct Sender {
         wanted: Vec<Levels>,
         picture: Picture,
@@ -3857,8 +3859,9 @@ pub mod choose {
     use crate::codec::{Layer, Packet, Picture, STEPS, Sender, TILE};
     use crate::coding::Rate;
     use crate::image::Image;
-    use crate::packet::{Code, Header, LONGEST, PAYLOAD_AT, Plan, Sent, send};
+    use crate::packet::{Code, Header, LONGEST, MOST, PAYLOAD_AT, Plan, Sent, send};
     use crate::rng::Rng;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SIZES: [u16; 5] = [1, 2, 4, 8, 16];
     const MIDDLING: u8 = 6;
@@ -3981,13 +3984,32 @@ pub mod choose {
 
     /// Each tile's part of the mean square error.
     fn by_tile(image: &Image, got: &Image) -> Vec<f64> {
-        let across = image.width().div_ceil(TILE);
-        let mut out = vec![0.0; across * image.height().div_ceil(TILE)];
-        for (i, (&a, &b)) in image.pixels().iter().zip(got.pixels()).enumerate() {
-            let (x, y) = (i % image.width(), i / image.width());
-            out[y / TILE * across + x / TILE] += f64::from(a.abs_diff(b)).powi(2) / image.pixels().len() as f64;
+        let (width, across) = (image.width(), image.width().div_ceil(TILE));
+        let mut out = vec![0u32; across * image.height().div_ceil(TILE)];
+        for (y, (a, b)) in image.pixels().chunks(width).zip(got.pixels().chunks(width)).enumerate() {
+            for (out, (a, b)) in out[y / TILE * across..].iter_mut().zip(a.chunks(TILE).zip(b.chunks(TILE))) {
+                *out += a.iter().zip(b).map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
+            }
         }
-        out
+        out.into_iter().map(|sum| f64::from(sum) / image.pixels().len() as f64).collect()
+    }
+
+    /// Runs every job on all cores and returns the results in order.
+    fn on_all_cores<T: Send>(jobs: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let (next, work) = (AtomicUsize::new(0), &work);
+        let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..std::thread::available_parallelism().map_or(1, usize::from).min(jobs))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let take = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&job| job < jobs);
+                        core::iter::from_fn(take).map(|job| (job, work(job))).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads.into_iter().flat_map(|thread| thread.join().unwrap_or_default()).collect()
+        });
+        done.sort_unstable_by_key(|&(job, _)| job);
+        done.into_iter().map(|(_, result)| result).collect()
     }
 
     /// One picture, measured once: how long every tile is and how much every layer helps at each step.
@@ -4002,41 +4024,51 @@ pub mod choose {
     }
 
     impl Study {
-        /// `None` if the picture is empty.
+        /// `None` if the picture is empty or has more tiles than a header can number.
         #[must_use]
         pub fn new(image: &Image) -> Option<Self> {
+            if image.width().div_ceil(TILE) * image.height().div_ceil(TILE) > MOST {
+                return None;
+            }
             let mut sender = Sender::new(image)?;
             let tiles = sender.picture().tiles();
             let error = |picture: &Picture| Some(by_tile(image, &picture.image()?));
             let blank = error(sender.picture())?;
+            let all: Vec<usize> = (0..tiles).collect();
             let (mut bytes, mut shared, mut errors) = ([const { Vec::new() }; 3], [const { Vec::new() }; 3], [const { Vec::new() }; 3]);
             for (i, layer) in Layer::ALL.into_iter().enumerate() {
-                for step in (0..STEPS).chain([MIDDLING]) {
-                    let mut out = Vec::new();
+                let measured = on_all_cores(STEPS.into(), |step| {
+                    let (mut sender, step, mut out) = (sender.clone(), step as u8, Vec::new());
                     let mut pack = |tiles: &[usize]| {
                         out.clear();
                         sender.pack(&Packet { layer, step, tiles }, &mut out).map(|()| out.len() as f64)
                     };
-                    let all: Vec<usize> = (0..tiles).collect();
                     let fours = all.chunks(4).map(&mut pack).sum::<Option<f64>>()?;
                     let alone = all.chunks(1).map(&mut pack).collect::<Option<Vec<f64>>>()?;
-                    shared[i].push((alone.iter().sum::<f64>() - fours) / (tiles - tiles.div_ceil(4)).max(1) as f64);
+                    let shared = (alone.iter().sum::<f64>() - fours) / (tiles - tiles.div_ceil(4)).max(1) as f64;
+                    Some((alone, shared, error(sender.picture())?))
+                });
+                for one in measured {
+                    let (alone, share, error) = one?;
                     bytes[i].push(alone);
-                    errors[i].push(error(sender.picture())?);
+                    shared[i].push(share);
+                    errors[i].push(error);
                 }
+                sender.pack(&Packet { layer, step: MIDDLING, tiles: &all }, &mut Vec::new())?;
             }
-            let (mut order, mut r) = ((0..tiles).collect::<Vec<_>>(), Rng::new(6, 6));
+            let (mut order, mut r) = (all, Rng::new(6, 6));
             (1..tiles).for_each(|i| order.swap(i, r.below(i + 1)));
             let whole = error(sender.picture())?;
-            let mut holes = [const { Vec::new() }; 3];
-            holes.fill(vec![0.0; tiles]);
-            for (hole, share) in holes.iter_mut().zip([8, 4, 2]) {
-                for part in 0..share {
-                    let mut torn = sender.picture().clone();
-                    order.iter().skip(part).step_by(share).for_each(|&tile| torn.forget(Layer::Base, tile));
-                    let torn = error(&torn)?;
-                    order.iter().skip(part).step_by(share).for_each(|&tile| hole[tile] = torn[tile] - whole[tile]);
-                }
+            let parts: Vec<(usize, usize)> = [8, 4, 2].into_iter().flat_map(|share| (0..share).map(move |part| (share, part))).collect();
+            let torn = on_all_cores(parts.len(), |job| {
+                let ((share, part), mut torn) = (parts[job], sender.picture().clone());
+                order.iter().skip(part).step_by(share).for_each(|&tile| torn.forget(Layer::Base, tile));
+                error(&torn)
+            });
+            let mut holes = [8, 4, 2].map(|_| vec![0.0; tiles]);
+            for ((share, part), torn) in parts.into_iter().zip(torn) {
+                let (hole, torn) = (&mut holes[3 - share.ilog2() as usize], torn?);
+                order.iter().skip(part).step_by(share).for_each(|&tile| hole[tile] = torn[tile] - whole[tile]);
             }
             let pixels = image.pixels().len() as f64;
             Some(Self { picture: sender.picture().clone(), pixels, blank, bytes, shared, errors, holes })
