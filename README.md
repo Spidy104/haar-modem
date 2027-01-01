@@ -63,5 +63,6 @@ The big idea was to protect the blurry preview harder than the detail. It helps 
 - It's a simulation. No antennas were harmed, or used.
 - It doesn't handle frequency drift, which a real radio would insist on.
 - Built and tested on 64-bit Windows. `fetch` calls the `curl.exe` that ships with Windows.
+- [MIT licensed](LICENSE). Take it, break it, send your cat through it.
 
 Be kind to your packets. They've been through a lot.
