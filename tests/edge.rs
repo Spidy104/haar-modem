@@ -547,6 +547,7 @@ fn manifest_rejects_dangerous_rows() {
 
 fn sent(image: &Image, step: u8) -> (Sender, Vec<(Layer, Vec<u8>)>) {
     let mut sender = Sender::new(image).unwrap();
+    sender.spare = step % 2 == 1;
     let tiles: Vec<usize> = (0..sender.picture().tiles()).collect();
     let pack = |layer| {
         let mut bytes = Vec::new();
@@ -617,6 +618,25 @@ fn codec_refuses_bad_packets_and_keeps_what_it_had() {
 }
 
 #[test]
+fn a_lost_preview_is_drawn_from_its_spare() {
+    let image = synthetic(Pattern::Ramp, 128, 64).unwrap();
+    let mut quality = [0.0; 2];
+    for (spare, quality) in [false, true].into_iter().zip(&mut quality) {
+        let (mut sender, mut receiver) = (Sender::new(&image).unwrap(), Picture::blank(128, 64).unwrap());
+        sender.spare = spare;
+        for tile in (0..8).filter(|&tile| tile != 3) {
+            let (packet, mut bytes) = (Packet { layer: Layer::Base, step: 5, tiles: &[tile] }, Vec::new());
+            sender.pack(&packet, &mut bytes).unwrap();
+            receiver.unpack(&packet, &bytes).unwrap();
+        }
+        *quality = image.psnr(&receiver.image().unwrap()).unwrap();
+        receiver.forget(Layer::Base, 7);
+        assert!(receiver.image().is_some());
+    }
+    assert!(quality[1] > quality[0], "{quality:?}");
+}
+
+#[test]
 fn codec_handles_packets_with_no_tiles() {
     let image = synthetic(Pattern::Ramp, 32, 32).unwrap();
     let (mut sender, mut bytes) = (Sender::new(&image).unwrap(), Vec::new());
@@ -624,7 +644,7 @@ fn codec_handles_packets_with_no_tiles() {
         bytes.clear();
         let nothing = Packet { layer, step: 0, tiles: &[] };
         sender.pack(&nothing, &mut bytes).unwrap();
-        assert_eq!(bytes, [1]);
+        assert_eq!(bytes, [if layer == Layer::Base { 2 } else { 1 }]);
         Picture::blank(32, 32).unwrap().unpack(&nothing, &bytes).unwrap();
     }
 }
@@ -651,6 +671,7 @@ fn codec_output_never_changes_on_either_path() {
             let mut hash = Sha256::default();
             for step in 0..STEPS {
                 let mut sender = start(&image).unwrap();
+                sender.spare = step % 2 == 1;
                 let count = sender.picture().tiles();
                 for (layer, each) in Layer::ALL.into_iter().zip([4, 4, 2]) {
                     let apart = count.div_ceil(each);
@@ -666,7 +687,7 @@ fn codec_output_never_changes_on_either_path() {
             }
             all += &hash.finish();
         }
-        assert_eq!(hex(all.as_bytes()), "05ffe51242b68dc90a5cc3dc8bbbceec8baf79220e42fd86a61983e2eb767770");
+        assert_eq!(hex(all.as_bytes()), "6867cc653c0e873cafb6c222adac2619a9149bf830d861e7785b7a5fbb95c43f");
     }
 }
 
@@ -757,7 +778,7 @@ fn mixed_batches_survive_garbage_and_both_decoders_agree() {
         }
     }
     if !cfg!(miri) {
-        assert_eq!(hash.finish(), "24ceefecb75f97686f06f6e5ba3a4826eb559f15b2219dbf360bba22f5d97089");
+        assert_eq!(hash.finish(), "94a9027737a685fc3f4388bc415c48d5d0e3434bfa8ea9f800bd7816f9c3205b");
     }
 }
 
@@ -791,6 +812,9 @@ fn groups_cover_every_tile_once_and_never_touch() {
                     assert_eq!(std::mem::replace(&mut owner[tile], group), u16::MAX, "a tile belongs to two groups");
                 }
             }
+            if each <= 4 && wide * high >= 32 {
+                assert!((0..owner.len()).all(|t| owner[t] != owner[picture.partner(t)]), "{wide}x{high} by {each}: a spare travels with its own tile");
+            }
             assert!(!owner.contains(&u16::MAX));
             if each <= 16 && wide * high >= 32 && wide.min(high) > 1 {
                 let beside = |t: usize| !(t + 1).is_multiple_of(wide) && owner[t] == owner[t + 1];
@@ -804,7 +828,7 @@ fn groups_cover_every_tile_once_and_never_touch() {
 #[test]
 fn receiver_names_every_way_a_packet_can_fail() {
     let fine = [Rate::FiveSixths, Rate::Half, Rate::TwoThirds, Rate::FiveSixths].map(Code::once);
-    let plan = Plan { tiles: [4, 1, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::TwoThirds); 4], fine], steps: [9; 3] };
+    let plan = Plan { tiles: [4, 1, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::TwoThirds); 4], fine], steps: [9; 3], spare: true };
     let (width, height) = if cfg!(miri) { (32, 9) } else { (40, 33) };
     let image = synthetic(PATTERNS[7].1, width, height).unwrap();
     let sent = send(&image, 33, &plan).unwrap();
@@ -835,7 +859,7 @@ fn receiver_names_every_way_a_packet_can_fail() {
 fn copies_add_up_and_one_good_copy_is_always_enough() {
     let (width, height) = if cfg!(miri) { (32, 9) } else { (64, 32) };
     let image = synthetic(PATTERNS[7].1, width, height).unwrap();
-    let plan = Plan { tiles: [2, 0, 0], codes: [[Code { rate: Rate::TwoThirds, copies: 3 }; 4]; 3], steps: [3; 3] };
+    let plan = Plan { tiles: [2, 0, 0], codes: [[Code { rate: Rate::TwoThirds, copies: 3 }; 4]; 3], steps: [3; 3], spare: true };
     let sent = send(&image, 0, &plan).unwrap();
     let (starts, header) = (sent.starts(), sent.frames[0].1);
     assert!(starts.len() == 3 && sent.frames.iter().all(|(_, h)| *h == header));
@@ -875,7 +899,7 @@ fn copies_add_up_and_one_good_copy_is_always_enough() {
 #[expect(clippy::suboptimal_flops, reason = "plain formulas read better")]
 fn listener_finds_packets_at_any_time_and_phase_and_ignores_the_rest() {
     let image = synthetic(PATTERNS[7].1, 32, 9).unwrap();
-    let plan = Plan { tiles: [1, 1, 0], codes: [[Code::once(Rate::TwoThirds); 4]; 3], steps: [9; 3] };
+    let plan = Plan { tiles: [1, 1, 0], codes: [[Code::once(Rate::TwoThirds); 4]; 3], steps: [9; 3], spare: true };
     let sent = send(&image, 0, &plan).unwrap();
     let (all, first) = (sent.stream.len() / 2, sent.frames[0].1.symbols());
     let want: Vec<_> = sent.frames.iter().map(|&(at, h)| (at, Ok(h))).collect();
@@ -941,7 +965,7 @@ fn listener_finds_packets_at_any_time_and_phase_and_ignores_the_rest() {
 #[test]
 fn loud_pictures_get_smaller_packets_then_coarser_steps_and_huge_ones_are_refused() {
     let (side, step) = if cfg!(miri) { (32, 6) } else { (64, 0) };
-    let plan = Plan { tiles: [4, 4, 32], codes: [[Code::once(Rate::Half); 4]; 3], steps: [step; 3] };
+    let plan = Plan { tiles: [4, 4, 32], codes: [[Code::once(Rate::Half); 4]; 3], steps: [step; 3], spare: true };
     let mut r = Rng::new(8, 8);
     let noisy = Image::new(side, side, (0..side * side).map(|_| if r.below(2) == 0 { 0 } else { 255 }).collect()).unwrap();
     let sent = send(&noisy, 0, &plan).unwrap();

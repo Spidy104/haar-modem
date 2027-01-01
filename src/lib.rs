@@ -1444,6 +1444,7 @@ pub mod codec {
     #![expect(clippy::cast_possible_truncation, reason = "the format bounds every level, size and share well below 16 bits")]
     #![expect(clippy::suboptimal_flops, reason = "without the FMA feature, mul_add is a slow library call")]
     use crate::image::Image;
+    use std::sync::LazyLock;
     use core::arch::x86_64::{
         __m128i, __m256i, __m512i, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_castps_si128, _mm_castsi128_ps, _mm_cmpgt_epi32, _mm_dpbusd_epi32,
         _mm_loadu_si128, _mm_min_epu32, _mm_movemask_epi8, _mm_or_si128, _mm_permutevar_ps, _mm_set1_epi32, _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi32,
@@ -1454,29 +1455,33 @@ pub mod codec {
 
     pub const TILE: usize = 32;
     pub const STEPS: u8 = 16;
-    pub const TABLES: usize = 2 * CONTEXTS + CONTEXTS + 1;
+    /// Sixteen for each kind of band, eight for each half of the quantiser, and one for the mean.
+    ///
+    /// The kinds are details and diagonal details, then the same two for the coarsest scale of the base and for the rest of it.
+    pub const TABLES: usize = 6 * 2 * CONTEXTS + 1;
     pub const SYMBOLS: usize = 16;
     const CONTEXTS: usize = 8;
     const ESCAPE: u16 = 15;
     const LONGEST: u32 = 11;
     const FULL: u32 = 1 << 12;
     const LOW: u32 = 1 << 15;
-    const LEAN: f32 = 9.0 / 64.0;
-    const PRICE: u32 = 614;
-    const MIDDLE_GRAY: f32 = 512.0;
-    const HALF: f32 = 0.5;
+    /// What a 256th of a bit costs in squared 64ths of a step, times 256.
+    const PRICE: u32 = 480;
     const ROWS: usize = 1 << 10;
     const FAR: u32 = 1 << 13;
     const NEVER: u32 = 200_000;
-    const EDGES: [u16; 7] = [1, 3, 6, 10, 17, 29, 52];
-    const PLACE: [u8; 64] = {
-        let (mut out, mut i) = ([0; 64], 0);
-        while i < 64 * 7 {
-            out[i / 7] += (EDGES[i % 7] as usize <= i / 7) as u8;
+    const fn places<const SIZE: usize>(edges: [usize; CONTEXTS - 1]) -> [u8; SIZE] {
+        let (mut out, mut i) = ([0; SIZE], 0);
+        while i < SIZE * edges.len() {
+            out[i / edges.len()] += (edges[i % edges.len()] <= i / edges.len()) as u8;
             i += 1;
         }
         out
-    };
+    }
+
+    const EDGES: [usize; 7] = [1, 3, 6, 12, 21, 36, 58];
+    const PLACE: [u8; 64] = places(EDGES);
+    const BASE_PLACE: [u8; 256] = places([2, 5, 10, 20, 40, 78, 150]);
 
     pub type Counts = [[u64; SYMBOLS]; TABLES];
     type Levels = [i16; TILE * TILE];
@@ -1531,36 +1536,31 @@ pub mod codec {
     #[repr(C, align(64))]
     struct Row([u32; 32]);
 
+    /// The cheapest level near `target` whose size is even or odd, and its cost.
+    fn weigh(target: u32, (ruler, odd): (u32, u32), prices: &[u32; SYMBOLS]) -> (u64, u16) {
+        let middle = (target + 32 * ruler + 32) >> 6;
+        let sizes = if middle % 2 == odd { [middle, odd * middle, middle] } else { [middle + 1, middle.max(2) - 1, odd * (middle + 1)] };
+        let cost = |size: u32| {
+            let level = (2 * size).saturating_sub(ruler);
+            let miss = u64::from(target.abs_diff(32 * level));
+            let (symbol, more) = if size < ESCAPE.into() { (size, 0) } else { (ESCAPE.into(), 2 * (size - u32::from(ESCAPE) + 1).ilog2() + 1) };
+            (miss * miss + u64::from(more * PRICE + prices[symbol as usize]), level as u16)
+        };
+        sizes.into_iter().filter(|size| size % 2 == odd).map(cost).min_by_key(|one| one.0).unwrap_or((u64::MAX, 0))
+    }
+
     impl Row {
-        const fn new(target: u32, prices: &[[u32; SYMBOLS]; TABLES]) -> Self {
-            let (mut out, mut i) = ([0; 32], 0);
-            while i < 32 {
-                let (ruler, odd) = (i as u32 / 8 % 2, i as u32 / 16);
-                let middle = (target + 32 * ruler + 32) >> 6;
-                let below = if middle == 0 { 1 } else { middle - 1 };
-                let last = if odd == 0 { 0 } else { middle + 1 };
-                let sizes = if middle % 2 == odd { [middle, middle, if odd == 0 { 0 } else { middle }] } else { [middle + 1, below, last] };
-                let (mut best, mut k) = (u32::MAX, 0);
-                while k < 3 {
-                    let level = (2 * sizes[k]).saturating_sub(ruler);
-                    let miss = target.abs_diff(32 * level) as u64;
-                    let (symbol, more) = if sizes[k] < ESCAPE as u32 { (sizes[k], 0) } else { (ESCAPE as u32, 2 * (sizes[k] - ESCAPE as u32 + 1).ilog2() + 1) };
-                    let cost = miss * miss + (more * PRICE + prices[i % 16][symbol as usize]) as u64;
-                    if cost < (best >> 12) as u64 {
-                        best = (cost as u32) << 12 | level << 2;
-                    }
-                    k += 1;
-                }
-                out[i] = best;
-                i += 1;
-            }
-            Self(out)
+        fn new(target: u32, prices: &[[u32; SYMBOLS]]) -> Self {
+            Self(core::array::from_fn(|i| {
+                let (cost, level) = weigh(target, (i as u32 / 8 % 2, i as u32 / 16), &prices[i % 16]);
+                (cost as u32) << 12 | u32::from(level) << 2
+            }))
         }
     }
 
     impl Row {
         #[inline(always)]
-        fn far(target: u32, prices: &[[u32; SYMBOLS]; TABLES]) -> Self {
+        fn far(target: u32, prices: &[[u32; SYMBOLS]]) -> Self {
             let mut out = Self([0; 32]);
             for (i, out) in out.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let (ruler, odd) = (i as u32 % 2, i as u32 / 2);
@@ -1587,46 +1587,38 @@ pub mod codec {
         starts: [[u16; SYMBOLS]; TABLES],
         prices: [[u32; SYMBOLS]; TABLES],
         shares: [[Share; SYMBOLS]; TABLES],
-        rows: [Row; ROWS],
+        /// For details and for diagonal details.
+        rows: [Vec<Row>; 2],
     }
 
     impl Tables {
         /// # Panics
         /// If a table has an empty slot or doesn't add up to 4096.
         #[must_use]
-        #[expect(clippy::large_stack_arrays, reason = "the shipped tables are built by the compiler")]
-        pub const fn new(sizes: &[[u16; SYMBOLS]; TABLES]) -> Self {
+        #[expect(clippy::large_stack_arrays, reason = "made once")]
+        pub fn new(sizes: &[[u16; SYMBOLS]; TABLES]) -> Self {
             const NONE: Share = Share { inverse: 0, limit: 0, start: 0, rest: 0 };
-            let mut out = Self {
-                starts: [[0; SYMBOLS]; TABLES],
-                prices: [[0; SYMBOLS]; TABLES],
-                shares: [[NONE; SYMBOLS]; TABLES],
-                rows: [const { Row([0; 32]) }; ROWS],
-            };
-            let mut t = 0;
-            while t < TABLES {
-                let (mut s, mut start) = (0, 0);
-                while s < SYMBOLS {
-                    let share = sizes[t][s];
+            let (mut starts, mut prices, mut shares) = ([[0; SYMBOLS]; TABLES], [[0; SYMBOLS]; TABLES], [[NONE; SYMBOLS]; TABLES]);
+            for (t, sizes) in sizes.iter().enumerate() {
+                let mut start = 0;
+                for (s, &share) in sizes.iter().enumerate() {
                     assert!(share > 0, "every symbol needs a slot");
-                    let inverse = (1 << 35) / share as u64 + 1;
-                    let sign = if s == 0 { 0 } else { 256 };
-                    out.starts[t][s] = start;
-                    out.prices[t][s] = (12 * 256 - log2_fixed(share as u64) + sign) * PRICE / 256;
-                    out.shares[t][s] = Share { inverse, limit: (share as u32) << 11, start, rest: FULL as u16 - share };
+                    starts[t][s] = start;
+                    prices[t][s] = (12 * 256 - log2_fixed(share.into()) + if s == 0 { 0 } else { 256 }) * PRICE / 256;
+                    shares[t][s] = Share { inverse: (1 << 35) / u64::from(share) + 1, limit: u32::from(share) << 11, start, rest: FULL as u16 - share };
                     start += share;
-                    s += 1;
                 }
-                assert!(start as u32 == FULL, "each table must fill 4096 slots");
-                t += 1;
+                assert!(u32::from(start) == FULL, "each table must fill 4096 slots");
             }
-            let mut i = 0;
-            while i < ROWS {
-                out.rows[i] = Row::new(i as u32, &out.prices);
-                i += 1;
-            }
-            out
+            let rows = [0, 1].map(|kind| (0..ROWS as u32).map(|target| Row::new(target, &prices[16 * kind..])).collect());
+            Self { starts, prices, shares, rows }
         }
+
+        #[inline(always)]
+        fn row<'a>(&'a self, (target, kind): (u32, usize), far: &'a mut Option<Row>) -> &'a Row {
+            self.rows[kind].get(target as usize).unwrap_or_else(|| far.insert(Row::far(target, &self.prices[16 * kind..])))
+        }
+
         #[must_use]
         pub fn shares(&self) -> [[u16; SYMBOLS]; TABLES] {
             self.shares.map(|row| row.map(|s| FULL as u16 - s.rest))
@@ -1662,33 +1654,134 @@ pub mod codec {
         out
     }
 
-    pub static TRAINED: Tables = Tables::new(&[
-        [4076, 5, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [3617, 438, 23, 6, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [3067, 890, 87, 29, 9, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [2141, 1712, 155, 54, 16, 6, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [1521, 2142, 283, 89, 30, 13, 6, 3, 2, 1, 1, 1, 1, 1, 1, 1],
-        [827, 2263, 621, 216, 86, 39, 20, 9, 5, 3, 2, 1, 1, 1, 1, 1],
-        [452, 1778, 764, 517, 275, 135, 71, 41, 25, 14, 8, 5, 3, 2, 1, 5],
-        [205, 982, 547, 496, 433, 324, 262, 179, 144, 110, 90, 60, 48, 41, 16, 159],
-        [3933, 1, 136, 12, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [3776, 1, 251, 40, 13, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [3788, 1, 235, 46, 12, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [3201, 5, 678, 129, 44, 18, 8, 4, 2, 1, 1, 1, 1, 1, 1, 1],
-        [2883, 1, 866, 208, 77, 28, 14, 7, 4, 2, 1, 1, 1, 1, 1, 1],
-        [2155, 4, 1124, 485, 176, 70, 36, 18, 11, 6, 4, 2, 1, 1, 1, 2],
-        [1369, 2, 1037, 731, 444, 227, 119, 62, 35, 21, 16, 10, 7, 4, 3, 9],
-        [623, 1, 648, 555, 486, 396, 337, 252, 191, 134, 112, 79, 63, 47, 40, 132],
-        [3815, 244, 16, 6, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        [2933, 1019, 84, 25, 12, 6, 4, 3, 2, 1, 1, 1, 1, 1, 1, 2],
-        [2503, 1278, 185, 55, 26, 15, 9, 5, 4, 3, 3, 2, 1, 2, 1, 4],
-        [2227, 1536, 196, 59, 27, 14, 10, 6, 4, 3, 3, 2, 1, 1, 1, 6],
-        [1815, 1554, 407, 141, 66, 36, 22, 14, 9, 6, 6, 3, 3, 2, 2, 10],
-        [1200, 1395, 687, 334, 172, 98, 59, 38, 26, 19, 14, 10, 7, 6, 5, 26],
-        [897, 1044, 679, 463, 309, 203, 137, 90, 64, 44, 34, 25, 19, 14, 12, 62],
-        [676, 650, 444, 353, 293, 245, 205, 170, 143, 118, 102, 86, 73, 62, 54, 422],
-        [301, 105, 84, 75, 86, 84, 89, 103, 115, 110, 118, 138, 157, 171, 108, 2252],
-    ]);
+    pub static TRAINED: LazyLock<Tables> = LazyLock::new(|| Tables::new(&[
+        [4066, 14, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3373, 658, 43, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3045, 892, 100, 31, 12, 5, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [2074, 1753, 180, 54, 17, 7, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1388, 2053, 420, 133, 51, 24, 11, 5, 3, 2, 1, 1, 1, 1, 1, 1],
+        [1212, 1458, 767, 337, 157, 73, 39, 22, 12, 8, 3, 1, 2, 1, 1, 3],
+        [737, 1112, 765, 552, 372, 216, 126, 73, 46, 31, 22, 13, 10, 7, 1, 13],
+        [340, 643, 531, 429, 394, 339, 272, 204, 176, 134, 125, 90, 80, 56, 34, 249],
+        [3893, 1, 169, 16, 6, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3738, 1, 270, 47, 20, 8, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3658, 1, 316, 77, 22, 9, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3086, 1, 750, 147, 60, 22, 12, 6, 4, 2, 1, 1, 1, 1, 1, 1],
+        [2411, 1, 1118, 339, 122, 50, 24, 13, 7, 4, 2, 1, 1, 1, 1, 1],
+        [1, 1811, 1088, 632, 283, 126, 63, 35, 21, 12, 9, 6, 3, 1, 1, 4],
+        [1, 1224, 870, 707, 519, 315, 196, 100, 59, 34, 20, 14, 10, 7, 5, 15],
+        [1, 634, 563, 476, 452, 397, 346, 275, 218, 169, 141, 78, 60, 55, 45, 186],
+        [4081, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3865, 210, 8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3461, 575, 40, 8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [2597, 1364, 92, 24, 7, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1664, 2051, 272, 67, 18, 10, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1433, 1534, 704, 263, 86, 40, 17, 7, 4, 2, 1, 1, 1, 1, 1, 1],
+        [868, 1141, 850, 572, 321, 167, 80, 37, 25, 11, 9, 5, 3, 2, 1, 4],
+        [369, 676, 580, 480, 440, 340, 291, 244, 173, 130, 82, 66, 52, 38, 23, 112],
+        [4062, 1, 20, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3997, 1, 81, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3943, 1, 127, 12, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3586, 1, 409, 68, 17, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [2947, 1, 877, 181, 55, 19, 5, 3, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 2219, 1134, 458, 165, 60, 26, 12, 8, 4, 3, 2, 1, 1, 1, 1],
+        [1, 1475, 976, 725, 450, 226, 120, 46, 33, 18, 9, 5, 3, 3, 3, 3],
+        [1, 741, 638, 522, 506, 407, 340, 233, 165, 133, 87, 69, 52, 42, 43, 117],
+        [1567, 434, 309, 204, 168, 130, 123, 92, 86, 79, 64, 58, 52, 49, 37, 644],
+        [508, 686, 447, 338, 244, 245, 169, 127, 91, 128, 93, 102, 89, 77, 50, 702],
+        [393, 502, 366, 359, 229, 215, 182, 182, 188, 107, 95, 99, 113, 91, 64, 911],
+        [296, 450, 370, 260, 246, 244, 163, 140, 120, 136, 120, 141, 146, 107, 61, 1096],
+        [258, 419, 339, 238, 195, 217, 212, 164, 126, 183, 99, 97, 83, 102, 53, 1311],
+        [114, 365, 188, 224, 212, 150, 167, 116, 183, 145, 159, 124, 116, 95, 88, 1650],
+        [117, 206, 143, 134, 164, 172, 168, 223, 176, 122, 143, 147, 105, 168, 105, 1803],
+        [132, 141, 191, 182, 132, 149, 132, 124, 132, 191, 141, 157, 132, 149, 149, 1862],
+        [665, 173, 256, 339, 263, 284, 117, 214, 200, 159, 145, 166, 166, 124, 152, 673],
+        [103, 926, 641, 387, 336, 208, 189, 141, 167, 121, 63, 90, 71, 63, 49, 541],
+        [230, 535, 474, 308, 306, 279, 193, 174, 167, 157, 157, 134, 121, 88, 90, 683],
+        [189, 412, 409, 318, 280, 205, 208, 217, 177, 187, 123, 107, 89, 96, 77, 1002],
+        [61, 306, 315, 205, 226, 226, 185, 168, 152, 142, 168, 168, 91, 143, 85, 1455],
+        [227, 103, 266, 224, 227, 170, 189, 135, 123, 152, 66, 148, 125, 123, 113, 1705],
+        [91, 215, 279, 238, 192, 174, 133, 128, 105, 165, 123, 114, 123, 100, 96, 1820],
+        [137, 177, 275, 206, 216, 236, 167, 265, 216, 187, 157, 167, 167, 177, 157, 1189],
+        [3950, 38, 14, 8, 8, 7, 7, 7, 8, 7, 7, 7, 7, 7, 7, 7],
+        [434, 336, 265, 248, 265, 230, 230, 248, 230, 230, 230, 230, 230, 230, 230, 230],
+        [747, 959, 315, 294, 157, 200, 157, 147, 136, 136, 157, 136, 147, 136, 136, 136],
+        [2114, 901, 294, 165, 101, 85, 56, 58, 40, 40, 42, 37, 42, 37, 34, 50],
+        [1237, 1086, 578, 333, 178, 152, 107, 69, 54, 58, 41, 45, 30, 39, 33, 56],
+        [626, 998, 500, 401, 329, 266, 147, 130, 84, 98, 78, 75, 60, 60, 40, 204],
+        [474, 447, 449, 426, 349, 257, 243, 198, 189, 113, 146, 109, 108, 73, 80, 435],
+        [227, 406, 276, 223, 220, 195, 204, 150, 148, 143, 139, 94, 116, 100, 40, 1415],
+        [794, 392, 317, 241, 196, 196, 196, 196, 196, 196, 196, 196, 196, 196, 196, 196],
+        [351, 317, 474, 250, 267, 250, 234, 217, 217, 217, 217, 217, 217, 217, 217, 217],
+        [2149, 755, 584, 120, 77, 45, 37, 45, 37, 37, 34, 37, 34, 34, 34, 37],
+        [822, 1327, 704, 328, 188, 110, 84, 70, 66, 70, 58, 58, 47, 55, 51, 58],
+        [275, 1326, 931, 406, 311, 213, 128, 78, 110, 42, 54, 38, 36, 46, 32, 70],
+        [504, 589, 822, 498, 352, 182, 259, 167, 133, 154, 86, 46, 60, 57, 47, 140],
+        [45, 766, 681, 418, 319, 279, 246, 160, 145, 154, 108, 84, 112, 64, 97, 418],
+        [19, 361, 288, 305, 257, 218, 199, 186, 192, 156, 137, 168, 131, 112, 106, 1261],
+        [4068, 11, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3580, 424, 47, 19, 7, 5, 2, 3, 2, 1, 1, 1, 1, 1, 1, 1],
+        [3022, 878, 110, 40, 18, 8, 7, 2, 2, 2, 1, 1, 1, 1, 1, 2],
+        [2089, 1573, 237, 103, 38, 19, 13, 6, 5, 3, 3, 1, 1, 1, 1, 3],
+        [1240, 1834, 482, 232, 113, 67, 40, 25, 15, 12, 7, 7, 4, 1, 2, 15],
+        [1043, 1104, 642, 424, 284, 168, 120, 86, 52, 38, 29, 24, 17, 12, 5, 48],
+        [553, 818, 598, 446, 334, 279, 219, 164, 136, 110, 79, 69, 53, 40, 19, 179],
+        [258, 410, 348, 309, 258, 252, 210, 205, 190, 157, 141, 131, 116, 126, 1, 984],
+        [4040, 1, 37, 5, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3943, 1, 111, 19, 6, 3, 2, 1, 1, 1, 2, 1, 1, 1, 1, 2],
+        [3730, 1, 258, 54, 17, 12, 6, 4, 4, 2, 1, 2, 1, 1, 1, 2],
+        [3127, 1, 627, 167, 73, 37, 18, 14, 8, 3, 6, 2, 3, 2, 1, 7],
+        [2234, 1, 949, 414, 203, 114, 57, 36, 26, 17, 9, 8, 5, 6, 4, 13],
+        [1, 1482, 879, 587, 362, 238, 158, 103, 71, 57, 35, 30, 16, 16, 12, 49],
+        [1, 897, 678, 501, 413, 339, 253, 212, 163, 114, 104, 76, 65, 49, 40, 191],
+        [1, 383, 392, 351, 326, 266, 235, 209, 179, 167, 154, 138, 123, 104, 104, 964],
+        [4078, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [3721, 307, 30, 12, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+        [3210, 746, 79, 25, 10, 4, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2],
+        [2380, 1415, 183, 68, 23, 8, 5, 4, 2, 2, 1, 1, 1, 1, 1, 1],
+        [1357, 1942, 412, 192, 89, 43, 26, 8, 10, 4, 5, 2, 2, 1, 1, 2],
+        [1266, 1157, 667, 387, 220, 136, 76, 55, 40, 30, 18, 10, 10, 7, 2, 15],
+        [738, 848, 630, 453, 346, 298, 204, 154, 111, 75, 54, 49, 31, 23, 9, 73],
+        [324, 509, 453, 383, 299, 303, 234, 196, 168, 156, 130, 139, 101, 89, 30, 582],
+        [4060, 1, 21, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [4003, 2, 54, 9, 4, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+        [3833, 2, 186, 33, 10, 7, 4, 4, 2, 3, 2, 2, 2, 2, 2, 2],
+        [3440, 1, 458, 115, 38, 17, 8, 6, 3, 2, 2, 2, 1, 1, 1, 1],
+        [2601, 1, 840, 356, 143, 73, 28, 19, 11, 5, 5, 4, 2, 2, 3, 3],
+        [1, 1723, 934, 554, 339, 204, 132, 76, 48, 25, 15, 13, 10, 6, 5, 11],
+        [1, 1064, 801, 570, 440, 292, 209, 163, 130, 88, 80, 54, 40, 39, 27, 98],
+        [2, 614, 453, 383, 359, 301, 270, 223, 188, 192, 154, 111, 95, 101, 83, 567],
+        [8, 173, 166, 36, 73, 158, 416, 1068, 1199, 742, 52, 1, 1, 1, 1, 1],
+    ]));
+
+    /// The chance of a minus, in 4096ths, for each band and the signs to the left and above: 0 none, 1 plus, 3 minus.
+    /// Measured on Rawzor. Smooth edges make neighbouring details take turns, or agree, depending on the band.
+    const MINUS: [u16; 48] = {
+        const PLUS: [[u16; 4]; 3] = [[1207, 2903, 2623, 1673], [2593, 1205, 1243, 1708], [1504, 2107, 1639, 1550]];
+        let (mut out, mut i) = ([FULL as u16 / 2; 48], 0);
+        while i < 48 {
+            let sum = [0, 1, 0, -1][i % 4] + 3 * [0, 1, 0, -1][i / 4 % 4];
+            if sum != 0 {
+                let plus = PLUS[i / 16][i32::unsigned_abs(sum) as usize - 1];
+                out[i] = if sum > 0 { FULL as u16 - plus } else { plus };
+            }
+            i += 1;
+        }
+        out
+    };
+
+    /// A packet's last signs are plain bits, because the coder starts out too empty to hold less than a bit.
+    const PLAIN: u32 = 12;
+
+    /// A row's values that aren't zero, and those that are negative, as bits.
+    type Signs = (u64, u64);
+
+    /// Where the chance of a minus for value `i` is, given its row so far and the row above.
+    #[inline(always)]
+    const fn sign_place(i: u32, now: Signs, above: Signs) -> usize {
+        let (left, up) = ((now.0 << 3 >> i & 1) | (now.1 << 3 >> i & 1) << 1, (above.0 >> i & 1) | (above.1 >> i & 1) << 1);
+        (16 * (i % 3) as u64 + 4 * up + left) as usize
+    }
 
     struct Writer<'a> {
         state: u32,
@@ -1713,6 +1806,14 @@ pub mod codec {
                 self.state = self.state << some | (bits >> count) as u32 & ((1 << some) - 1);
                 bits &= (1 << count) - 1;
             }
+        }
+
+        /// Writes whether something with a chance of `chance` 4096ths happened.
+        #[inline(always)]
+        fn coin(&mut self, happened: bool, chance: u16) {
+            let (share, start) = if happened { (chance.into(), 0) } else { (FULL - u32::from(chance), chance.into()) };
+            self.make_room(share << 11);
+            self.state = self.state / share * FULL + self.state % share + start;
         }
 
         #[inline(always)]
@@ -1750,18 +1851,20 @@ pub mod codec {
         len: usize,
         sizes: [u16; 768],
         codes: [u16; 768],
+        /// For the base: bits and how many. For details: which values aren't zero, and which are negative.
         signs: [(u64, u32); 16],
+        details: [Signs; 16],
     }
 
     impl Coded {
-        const EMPTY: Self = Self { len: 0, sizes: [0; 768], codes: [0; 768], signs: [(0, 0); 16] };
+        const EMPTY: Self = Self { len: 0, sizes: [0; 768], codes: [0; 768], signs: [(0, 0); 16], details: [(0, 0); 16] };
 
         #[inline(always)]
         fn detail(&mut self, side: usize, levels: &[i16]) {
             self.len = 3 * side * side;
             let (mut above, mut top) = ([[0u16; 19]; 3], [[0u16; 19]; 3]);
             let mut state = 0u64;
-            let outs = self.sizes.chunks_exact_mut(3 * side).zip(self.codes.chunks_exact_mut(3 * side)).zip(&mut self.signs);
+            let outs = self.sizes.chunks_exact_mut(3 * side).zip(self.codes.chunks_exact_mut(3 * side)).zip(&mut self.details);
             for (levels, ((sizes, codes), signs)) in levels.chunks_exact(3 * side).zip(outs) {
                 let mut now = [[0u16; 19]; 3];
                 let (mut big, mut code) = ([[0u16; 16]; 3], [[0u16; 16]; 3]);
@@ -1776,8 +1879,8 @@ pub mod codec {
                     for x in 0..16 {
                         let beside = if b > 0 { now[0][x + 2] } else { 0 } + if b > 1 { now[1][x + 2] } else { 0 };
                         let near = 3 * (now[b][x + 1] + above[b][x + 2]) + above[b][x + 3] + now[b][x] + top[b][x + 2] + beside;
-                        let place: u16 = EDGES.iter().map(|&e| u16::from(near >= e)).sum();
-                        code[b][x] = place * 16 + big[b][x].min(ESCAPE);
+                        let place: u16 = EDGES.iter().map(|&e| u16::from(near >= e as u16)).sum();
+                        code[b][x] = (16 * u16::from(b == 2) + place) * 16 + big[b][x].min(ESCAPE);
                     }
                     for x in 0..16 {
                         odd |= u64::from(big[b][x] & 1) << (3 * x + b);
@@ -1803,36 +1906,32 @@ pub mod codec {
                 sizes.copy_from_slice(&all_sizes[..3 * side]);
                 codes.copy_from_slice(&all_codes[..3 * side]);
                 state = state >> (3 * side) & 1 | (state >> (3 * side - 1) & 1) << 1;
-                *signs = (0, 0);
-                while some != 0 {
-                    signs.0 |= (minus >> some.trailing_zeros() & 1) << signs.1;
-                    signs.1 += 1;
-                    some &= some - 1;
-                }
+                *signs = (some, minus);
             }
         }
         fn base(&mut self, levels: &[i16]) {
             self.len = 64;
-            let mut mags = [[0u16; 11]; 10];
-            let mut table = 3 * CONTEXTS as u16;
-            for (y, signs) in self.signs[..8].iter_mut().enumerate() {
-                *signs = (0, 0);
-                for x in 0..8 {
-                    let i = 8 * y + x;
-                    let value = i32::from(levels[i]) - guess(levels, i);
-                    let size = value.unsigned_abs() as u16;
-                    let near = 3 * (mags[y + 2][x + 1] + mags[y + 1][x + 2]) + mags[y + 1][x + 3] + mags[y + 2][x] + mags[y][x + 2];
-                    mags[y + 2][x + 2] = (2 * size).min(255);
-                    if i > 0 {
-                        table = 2 * CONTEXTS as u16 + u16::from(PLACE[usize::from(near.min(63))]);
-                    }
-                    self.sizes[i] = size;
-                    self.codes[i] = table * 16 + size.min(ESCAPE);
-                    signs.0 |= u64::from(value < 0) << signs.1;
-                    signs.1 += u32::from(value != 0);
+            let (mut near, mut state) = (Near::default(), 0);
+            for (i, &level) in levels.iter().enumerate() {
+                let signs = &mut self.signs[i / 8];
+                if i % 8 == 0 {
+                    *signs = (0, 0);
                 }
+                let level_size = level.unsigned_abs();
+                let size = if i == 0 { level_size.bit_width() as u16 } else { level_size.div_ceil(2) };
+                self.sizes[i] = size;
+                self.codes[i] = near.table(i, state) as u16 * 16 + size.min(ESCAPE);
+                signs.0 |= u64::from(level < 0) << signs.1;
+                signs.1 += u32::from(level != 0);
+                near.learn(i, level_size);
+                state = if i == 0 { 0 } else { follow(state, size) };
             }
+            // The mean goes out as its length, and its lower bits after the signs of the first row.
+            let (signs, more) = (&mut self.signs[0], u32::from(self.sizes[0].saturating_sub(1)));
+            signs.0 |= u64::from(levels[0].unsigned_abs() & ((1 << more) - 1)) << signs.1;
+            signs.1 += more;
         }
+
         #[inline(always)]
         fn fill(&mut self, layer: Layer, levels: &[i16]) {
             match layer {
@@ -1845,11 +1944,12 @@ pub mod codec {
     struct Reader<'a> {
         state: u32,
         bytes: &'a [u8],
+        spares: Vec<u16>,
     }
 
     impl<'a> Reader<'a> {
         const fn new(bytes: &'a [u8]) -> Self {
-            let mut new = Self { state: 0, bytes };
+            let mut new = Self { state: 0, bytes, spares: Vec::new() };
             new.refill();
             new
         }
@@ -1875,6 +1975,40 @@ pub mod codec {
                 got += some;
             }
             out
+        }
+
+        #[inline(always)]
+        fn coin(&mut self, chance: u16) -> bool {
+            let (slot, chance) = (self.state % FULL, u32::from(chance));
+            let happened = slot < chance;
+            let (share, start) = if happened { (chance, 0) } else { (FULL - chance, chance) };
+            self.state = share * (self.state / FULL) + slot - start;
+            self.refill();
+            happened
+        }
+
+        /// Gives a row of details its signs.
+        #[inline(always)]
+        fn signs(&mut self, out: &mut [i16], above: Signs, more: &mut u32) -> Signs {
+            let (side, mut now) = (out.len() / 3, (0, 0));
+            for (b, out) in out.chunks_exact(side).enumerate() {
+                for (x, &value) in out.iter().enumerate() {
+                    now.0 |= u64::from(value != 0) << (3 * x + b);
+                }
+            }
+            let mut left = now.0;
+            while left != 0 {
+                let i = left.trailing_zeros();
+                left &= left - 1;
+                let minus = if *more > PLAIN { self.coin(MINUS[sign_place(i, now, above)]) } else { self.bit() };
+                *more -= 1;
+                if minus {
+                    now.1 |= 1 << i;
+                    let value = &mut out[(i % 3) as usize * side + (i / 3) as usize];
+                    *value = -*value;
+                }
+            }
+            now
         }
 
         #[inline(always)]
@@ -1918,9 +2052,9 @@ pub mod codec {
                     for b in 0..3 {
                         let near = known[b][x] + 3 * (recent >> 16 & 255) as u16 + (recent >> 40 & 255) as u16 + same;
                         let ruler = u16::from(state >> 1);
-                        let size = self.size(&tables.starts[usize::from(ruler) * CONTEXTS + usize::from(PLACE[usize::from(near.min(63))] % 8)])?;
+                        let size = self.size(&tables.starts[16 * usize::from(b == 2) + usize::from(ruler) * CONTEXTS + usize::from(PLACE[usize::from(near.min(63))] % 8)])?;
                         let level = (2 * size).saturating_sub(ruler);
-                        state = state >> 1 | (state << 1 ^ (size as u8) << 1) & 2;
+                        state = follow(state, size);
                         out[b * SIDE + x] = level.cast_signed();
                         let small = level.min(255);
                         now[b][x + 2] = small;
@@ -1934,20 +2068,20 @@ pub mod codec {
         }
 
         fn base(&mut self, tables: &Tables, out: &mut [i16]) -> Option<()> {
-            let mut mags = [[0u16; 11]; 10];
+            let (mut near, mut state) = (Near::default(), 0);
             for (i, out) in out.iter_mut().enumerate() {
-                let (x, y) = (i % 8, i / 8);
-                let near = 3 * (mags[y + 2][x + 1] + mags[y + 1][x + 2]) + mags[y + 1][x + 3] + mags[y + 2][x] + mags[y][x + 2];
-                let table = if i == 0 { 3 * CONTEXTS } else { 2 * CONTEXTS + usize::from(PLACE[usize::from(near.min(63))]) };
-                let size = self.size(&tables.starts[table])?;
-                mags[y + 2][x + 2] = (2 * size).min(255);
-                *out = size.cast_signed();
+                let size = self.size(&tables.starts[near.table(i, state)])?;
+                let level = if i == 0 { size } else { (2 * size).saturating_sub((state >> 1).into()) };
+                state = if i == 0 { 0 } else { follow(state, size) };
+                near.learn(i, level);
+                *out = level.cast_signed();
             }
-            Some(())
+            (out[0] < 14).then_some(())
         }
 
         #[inline(always)]
         fn layer(&mut self, (layer, tables): (Layer, &Tables), out: &mut [i16]) -> Option<()> {
+            let spare = layer == Layer::Base && self.bits(1) == 1;
             for out in out.chunks_exact_mut(layer.span().len()) {
                 match layer {
                     Layer::Base => self.base(tables, out),
@@ -1955,17 +2089,29 @@ pub mod codec {
                     Layer::Fine => self.detail::<16>(tables, out),
                 }?;
             }
-            let (side, bands) = (layer.side(), if layer == Layer::Base { 1 } else { 3 });
-            for out in out.chunks_exact_mut(bands * side) {
-                let mut signs = self.bits(out.iter().map(|&v| u32::from(v != 0)).sum());
-                for x in 0..side {
-                    for b in 0..bands {
-                        let value = &mut out[b * side + x];
-                        let some = u8::from(*value != 0);
-                        let minus = i16::from(some & signs.to_le_bytes()[0]);
-                        *value = (*value ^ -minus) + minus;
-                        signs >>= some;
-                    }
+            if layer != Layer::Base {
+                let mut more = out.iter().map(|&v| u32::from(v != 0)).sum();
+                for out in out.chunks_exact_mut(layer.span().len()) {
+                    out.chunks_exact_mut(3 * layer.side()).fold((0, 0), |above, out| self.signs(out, above, &mut more));
+                }
+                return (self.state == 1 && self.bytes.is_empty()).then_some(());
+            }
+            for (row, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let more = if row % 8 == 0 { (out[0] - 1).max(0).cast_unsigned().into() } else { 0 };
+                let mut signs = self.bits(out.iter().map(|&v| u32::from(v != 0)).sum::<u32>() + more);
+                for value in &mut *out {
+                    let some = u8::from(*value != 0);
+                    let minus = i16::from(some & signs.to_le_bytes()[0]);
+                    *value = (*value ^ -minus) + minus;
+                    signs >>= some;
+                }
+                if spare && row % 8 == 7 {
+                    let spare = self.bits(SPARE_BITS) as u16;
+                    self.spares.push(spare);
+                }
+                if more > 0 {
+                    let size = 1 << more | signs as i16;
+                    out[0] = if out[0] < 0 { -size } else { size };
                 }
             }
             (self.state == 1 && self.bytes.is_empty()).then_some(())
@@ -1977,92 +2123,151 @@ pub mod codec {
         }
     }
 
-    #[inline(always)]
-    fn guess(values: &[i16], i: usize) -> i32 {
-        let at = |back: usize| i.checked_sub(back).map_or(0, |j| i32::from(values[j]));
-        let (left, up, corner) = (at(1), at(8), at(9));
-        if i < 8 {
-            left
-        } else if i % 8 == 0 {
-            up
-        } else {
-            (left + up - corner).max(left.min(up)).min(left.max(up))
+    /// Dependent quantisation with four states (Schwarz et al. 2019): states 2 and 3 use odd levels.
+    const fn follow(state: u8, size: u16) -> u8 {
+        state >> 1 | (state << 1 ^ (size as u8) << 1) & 2
+    }
+
+    /// Sizes around a place in the base layer. Its 64 values are the mean and three bands at each of three scales,
+    /// laid out as a square with the mean in the top left corner.
+    #[derive(Clone, Default)]
+    struct Near([[u16; 11]; 10]);
+
+    impl Near {
+        #[inline(always)]
+        fn table(&self, i: usize, state: u8) -> usize {
+            let (x, y, sizes) = (i % 8, i / 8, &self.0);
+            if i == 0 {
+                return TABLES - 1;
+            }
+            let side = 1 << x.max(y).ilog2();
+            let kind = 2 + 2 * usize::from(side > 1) + usize::from(x & y & side > 0);
+            let (beside, parent) = (sizes[y + 2][x + 1] + sizes[y + 1][x + 2], sizes[y / 2 + 2][x / 2 + 2]);
+            let near = 3 * beside + sizes[y + 1][x + 3] + sizes[y + 2][x] + sizes[y][x + 2] + 2 * parent;
+            (2 * kind + usize::from(state >> 1)) * CONTEXTS + usize::from(BASE_PLACE[usize::from(near.min(255))])
+        }
+
+        #[inline(always)]
+        fn learn(&mut self, i: usize, level: u16) {
+            self.0[i / 8 + 2][i % 8 + 2] = if i == 0 { 0 } else { level.min(255) };
         }
     }
+
+    /// The 9/7 wavelet in lifting steps (Daubechies and Sweldens 1998).
+    const LIFTS: [f32; 4] = [-1.586_134_3, -0.052_980_12, 0.882_911_1, 0.443_506_85];
+    const GAIN: f32 = 1.149_604_4;
+    const SCALES: usize = 5;
+    const WIDE: usize = 16;
+
+    /// Splits `N` lines into coarse and fine parts, or puts them back together. Takes their even and odd values.
+    #[inline(always)]
+    fn lift<const N: usize>(even: &mut [[f32; N]], odd: &mut [[f32; N]], back: bool) {
+        let scale = |line: &mut [[f32; N]], by: f32| line.as_flattened_mut().iter_mut().for_each(|v| *v *= by);
+        let add = |to: &mut [f32; N], [a, b]: [&[f32; N]; 2], factor: f32| {
+            for x in 0..N {
+                to[x] += factor * (a[x] + b[x]);
+            }
+        };
+        let end = even.len() - 1;
+        if back {
+            scale(even, 1.0 / GAIN);
+            scale(odd, GAIN);
+        }
+        for i in 0..4 {
+            let (step, factor) = if back { (3 - i, -LIFTS[3 - i]) } else { (i, LIFTS[i]) };
+            if step % 2 == 0 {
+                odd.iter_mut().zip(even.array_windows()).for_each(|(to, [a, b])| add(to, [a, b], factor));
+                add(&mut odd[end], [&even[end]; 2], factor);
+            } else {
+                add(&mut even[0], [&odd[0]; 2], factor);
+                even[1..].iter_mut().zip(odd.array_windows()).for_each(|(to, [a, b])| add(to, [a, b], factor));
+            }
+        }
+        if !back {
+            scale(even, GAIN);
+            scale(odd, 1.0 / GAIN);
+        }
+    }
+
+    /// The wavelet coefficients of a whole picture, or its pixels, with sides that are multiples of `TILE`.
     struct Plane {
-        width: usize,
-        height: usize,
+        across: usize,
+        down: usize,
         data: Vec<f32>,
     }
 
-    type Ringed = [[f32; 18]; 18];
-
     impl Plane {
         #[inline(always)]
-        fn look_outside(&self, ring: &mut Ringed, (left, top): (usize, usize), side: usize) {
-            let at = |x: usize, y: usize| self.data[y.min(self.height - 1) * self.width + x.min(self.width - 1)];
-            for i in 0..side {
-                ring[0][i + 1] = at(left + i, top.saturating_sub(1));
-                ring[side + 1][i + 1] = at(left + i, top + side);
-                ring[i + 1][0] = at(left.saturating_sub(1), top + i);
-                ring[i + 1][side + 1] = at(left + side, top + i);
+        fn wavelet(&mut self, back: bool) {
+            let stride = TILE * self.across;
+            let mut room = vec![[0.0; WIDE]; TILE * self.across.max(self.down)];
+            for i in 0..SCALES {
+                let scale = if back { SCALES - 1 - i } else { i };
+                let (wide, half) = (stride >> scale, (TILE * self.down) >> (scale + 1));
+                for upright in [!back, back] {
+                    if upright {
+                        let (even, odd) = room[..2 * half].split_at_mut(half);
+                        for first in (0..wide).step_by(WIDE) {
+                            let lanes = WIDE.min(wide - first);
+                            let places = |row: usize, split: bool| if split { [row, row + half] } else { [2 * row, 2 * row + 1] }.map(|y| y * stride + first);
+                            for (row, (even, odd)) in even.iter_mut().zip(&mut *odd).enumerate() {
+                                let [a, b] = places(row, back);
+                                even[..lanes].copy_from_slice(&self.data[a..][..lanes]);
+                                odd[..lanes].copy_from_slice(&self.data[b..][..lanes]);
+                            }
+                            lift(even, odd, back);
+                            for (row, (even, odd)) in even.iter().zip(&*odd).enumerate() {
+                                let [a, b] = places(row, !back);
+                                self.data[a..][..lanes].copy_from_slice(&even[..lanes]);
+                                self.data[b..][..lanes].copy_from_slice(&odd[..lanes]);
+                            }
+                        }
+                        continue;
+                    }
+                    let (even, odd) = room.as_flattened_mut().as_chunks_mut::<1>().0[..wide].split_at_mut(wide / 2);
+                    for row in self.data.chunks_exact_mut(stride).take(2 * half) {
+                        let row = &mut row[..wide];
+                        if back {
+                            even.as_flattened_mut().copy_from_slice(&row[..wide / 2]);
+                            odd.as_flattened_mut().copy_from_slice(&row[wide / 2..]);
+                        } else {
+                            row.as_chunks::<2>().0.iter().zip(even.iter_mut().zip(&mut *odd)).for_each(|(&[a, b], (even, odd))| (*even, *odd) = ([a], [b]));
+                        }
+                        lift(even, odd, back);
+                        if back {
+                            row.as_chunks_mut::<2>().0.iter_mut().zip(even.iter().zip(&*odd)).for_each(|(to, ([a], [b]))| *to = [*a, *b]);
+                        } else {
+                            row[..wide / 2].copy_from_slice(even.as_flattened());
+                            row[wide / 2..].copy_from_slice(odd.as_flattened());
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Where the values of a tile are: runs of equal length in the tile and in the plane.
+        #[inline(always)]
+        fn runs(&self, tile: usize, mut each: impl FnMut(usize, usize, usize)) {
+            let (x, y, stride) = (tile % self.across, tile / self.across, TILE * self.across);
+            each(0, y * stride + x, 1);
+            for scale in 0..SCALES {
+                let side = 1 << scale;
+                for (band, [right, low]) in [[1, 0], [0, 1], [1, 1]].into_iter().enumerate() {
+                    for row in 0..side {
+                        let inside = if side < 8 { 8 * (low * side + row) + right * side } else { side * side + (3 * row + band) * side };
+                        let (top, left) = (low * side * self.down + side * y + row, right * side * self.across + side * x);
+                        each(inside, top * stride + left, side);
+                    }
+                }
             }
         }
     }
 
-    #[inline(always)]
-    fn ringed<const SIDE: usize>(data: &[f32], stride: usize) -> Ringed {
-        let mut out = [[0.0; 18]; 18];
-        for (row, data) in out[1..=SIDE].iter_mut().zip(data.chunks(stride)) {
-            row[1..=SIDE].copy_from_slice(&data[..SIDE]);
-            row[0] = row[1];
-            row[SIDE + 1] = row[SIDE];
-        }
-        out[0] = out[1];
-        out[SIDE + 1] = out[SIDE];
-        out
-    }
+    /// A base can also carry a rough mean and two slopes of a tile far away, in case that one gets lost.
+    /// The first bit of a base packet says whether it does.
+    const SPARE: [(usize, f32, i32); 3] = [(0, 512.0, 4), (1, 512.0, 3), (8, 512.0, 3)];
+    pub(crate) const SPARE_BITS: u32 = 10;
 
-    #[inline(always)]
-    fn lean<const SIDE: usize>(ring: &Ringed, y: usize) -> [[f32; SIDE]; 2] {
-        let (up, here, down) = (&ring[y], &ring[y + 1], &ring[y + 2]);
-        [core::array::from_fn(|x| LEAN * (here[x] - here[x + 2])), core::array::from_fn(|x| LEAN * (up[x + 1] - down[x + 1]))]
-    }
-
-    type Quad<const SIDE: usize> = [[f32; SIDE]; 4];
-
-    #[inline(always)]
-    fn grow<const SIDE: usize>(ring: &Ringed, (levels, half): (&[i16], f32), mut out: impl FnMut(usize, &Quad<SIDE>)) {
-        for (y, levels) in levels.chunks_exact(3 * SIDE).enumerate() {
-            let guess = lean::<SIDE>(ring, y);
-            let (bands, _) = levels.as_chunks::<SIDE>();
-            let low: &[f32; SIDE] = ring[y + 1][1..].first_chunk().unwrap_or(&[0.0; SIDE]);
-            let h: [f32; SIDE] = core::array::from_fn(|x| f32::from(bands[0][x]) * half + guess[0][x]);
-            let v: [f32; SIDE] = core::array::from_fn(|x| f32::from(bands[1][x]) * half + guess[1][x]);
-            let d: [f32; SIDE] = core::array::from_fn(|x| f32::from(bands[2][x]) * half + 0.0);
-            let mut quad = [[0.0; SIDE]; 4];
-            for x in 0..SIDE {
-                quad[0][x] = HALF * (low[x] + h[x] + v[x] + d[x]);
-            }
-            for x in 0..SIDE {
-                quad[1][x] = HALF * (low[x] - h[x] + v[x] - d[x]);
-            }
-            for x in 0..SIDE {
-                quad[2][x] = HALF * (low[x] + h[x] - v[x] - d[x]);
-            }
-            for x in 0..SIDE {
-                quad[3][x] = HALF * (low[x] - h[x] - v[x] + d[x]);
-            }
-            out(y, &quad);
-        }
-    }
-
-    #[inline(always)]
-    fn weave<T: Copy, const SIDE: usize>(left: &[T; SIDE], right: &[T; SIDE], out: &mut [T]) {
-        for (x, out) in out.as_chunks_mut::<2>().0.iter_mut().enumerate().take(SIDE) {
-            *out = [left[x], right[x]];
-        }
-    }
     #[derive(Clone)]
     pub struct Picture {
         width: usize,
@@ -2070,6 +2275,7 @@ pub mod codec {
         across: usize,
         levels: Vec<Levels>,
         steps: Vec<[Option<u8>; 3]>,
+        spares: Vec<Option<u16>>,
         work: Vec<i16>,
         fast: bool,
         pub patch: bool,
@@ -2099,7 +2305,7 @@ pub mod codec {
             let across = width.div_ceil(TILE);
             let tiles = across * height.div_ceil(TILE);
             let (levels, steps) = (vec![[0; TILE * TILE]; tiles], vec![[None; 3]; tiles]);
-            Some(Self { width, height, across, levels, steps, work: Vec::new(), fast: false, patch: true })
+            Some(Self { width, height, across, levels, steps, spares: vec![None; tiles], work: Vec::new(), fast: false, patch: true })
         }
 
         #[must_use]
@@ -2110,6 +2316,16 @@ pub mod codec {
         /// Drops what was received of one layer of one tile.
         pub fn forget(&mut self, layer: Layer, tile: usize) {
             self.steps[tile][layer as usize] = None;
+            if layer == Layer::Base {
+                let other = self.partner(tile);
+                self.spares[other] = None;
+            }
+        }
+
+        /// The tile whose spare travels with `tile`: far away, and never in the same packet if packets hold up to 4 tiles.
+        #[must_use]
+        pub const fn partner(&self, tile: usize) -> usize {
+            (tile + 5 * self.tiles() / 8 + 1) % self.tiles()
         }
 
         /// Tiles in one row.
@@ -2131,76 +2347,57 @@ pub mod codec {
             let (span, layer) = (packet.layer.span(), packet.layer);
             self.work.clear();
             self.work.resize(packet.tiles.len() * span.len(), 0);
-            let (mut reader, kind) = (Reader::new(bytes), (layer, &TRAINED));
+            let (mut reader, kind) = (Reader::new(bytes), (layer, &*TRAINED));
             if self.fast {
                 // SAFETY: `fast` is only set when the CPU has every feature named on `layer_fast`.
                 unsafe { reader.layer_fast(kind, &mut self.work) }?;
             } else {
                 reader.layer(kind, &mut self.work)?;
             }
-            if layer == Layer::Base {
-                for work in self.work.chunks_exact_mut(span.len()) {
-                    for i in 0..work.len() {
-                        work[i] = i16::try_from(guess(work, i) + i32::from(work[i])).ok().filter(|v| v.abs() <= 1 << 12)?;
-                    }
-                }
-            }
             for (work, &tile) in self.work.chunks_exact(span.len()).zip(packet.tiles) {
                 self.levels[tile][span.clone()].copy_from_slice(work);
                 self.steps[tile][layer as usize] = Some(packet.step);
             }
+            for (&spare, &tile) in reader.spares.iter().zip(packet.tiles) {
+                let other = self.partner(tile);
+                self.spares[other] = Some(spare);
+            }
             Some(())
         }
 
-        #[inline(always)]
-        fn base(&self, tile: usize, out: &mut [f32], stride: usize) {
-            let step = self.steps[tile][0].map_or(0.0, step_size);
-            for (out, levels) in out.chunks_mut(stride).zip(self.levels[tile][..64].as_chunks::<8>().0) {
-                for (out, &level) in out.iter_mut().zip(levels) {
-                    *out = MIDDLE_GRAY + f32::from(level) * step;
-                }
-            }
-        }
-
-        #[inline(always)]
-        fn detail(&self, tile: usize, layer: Layer) -> (&[i16], f32) {
-            (&self.levels[tile][layer.span()], self.steps[tile][layer as usize].map_or(0.0, |s| 0.5 * step_size(s)))
-        }
-
-        fn patch_holes(&self, base: &mut Plane) {
+        /// Gives tiles without a base the mean of the tiles around them, working inwards.
+        fn patch_holes(&self, plane: &mut Plane) {
             let mut known: Vec<bool> = (0..self.tiles()).map(|tile| self.has(Layer::Base, tile)).collect();
-            loop {
-                let before = known.clone();
-                for tile in (0..known.len()).filter(|&t| !before[t]) {
-                    let (x, y) = (tile % self.across, tile / self.across);
-                    let beside = [
-                        (x > 0).then(|| tile - 1),
-                        (x + 1 < self.across).then_some(tile + 1),
-                        tile.checked_sub(self.across),
-                        Some(tile + self.across),
-                    ];
-                    let beside = beside.map(|t| t.is_some_and(|t| before.get(t) == Some(&true)));
-                    if beside == [false; 4] {
-                        continue;
-                    }
-                    let start = 8 * (y * base.width + x);
-                    for i in 0..64 {
-                        let (row, column) = (start + i / 8 * base.width, i % 8);
-                        let from = [
-                            (row.wrapping_sub(1), column),
-                            (row + 8, 7 - column),
-                            ((start + column).wrapping_sub(base.width), i / 8),
-                            (start + column + 8 * base.width, 7 - i / 8),
-                        ];
-                        let (mut sum, mut weights) = (0.0, 0.0);
-                        for (&(at, far), _) in from.iter().zip(beside).filter(|(_, there)| *there) {
-                            let weight = 1.0 / (f32::from(far as u8) + 1.0);
-                            sum += weight * base.data[at];
-                            weights += weight;
+            for tile in (0..known.len()).filter(|&t| !self.has(Layer::Base, t)) {
+                if let Some(spare) = self.spares[tile] {
+                    let values = open_spare(spare);
+                    let mut spots = [0; 3];
+                    plane.runs(tile, |inside, at, _| {
+                        for (spot, value) in spots.iter_mut().zip(&values) {
+                            if value.0 == inside {
+                                *spot = at;
+                            }
                         }
-                        base.data[row + column] = sum / weights;
+                    });
+                    for (spot, value) in spots.into_iter().zip(values) {
+                        plane.data[spot] = value.1;
                     }
                     known[tile] = true;
+                }
+            }
+            loop {
+                let before = known.clone();
+                let mean = |tile: usize| tile / self.across * TILE * self.across + tile % self.across;
+                for tile in (0..known.len()).filter(|&t| !before[t]) {
+                    let x = tile % self.across;
+                    let beside = [(x > 0).then(|| tile - 1), (x + 1 < self.across).then_some(tile + 1), tile.checked_sub(self.across), Some(tile + self.across)];
+                    let (mut sum, mut count) = (0.0, 0.0);
+                    for near in beside.into_iter().flatten().filter(|&t| before.get(t) == Some(&true)) {
+                        (sum, count) = (sum + plane.data[mean(near)], count + 1.0);
+                    }
+                    if count > 0.0 {
+                        (plane.data[mean(tile)], known[tile]) = (sum / count, true);
+                    }
                 }
                 if known == before {
                     return;
@@ -2210,53 +2407,30 @@ pub mod codec {
 
         #[inline(always)]
         fn draw(&self, pixels: &mut [u8]) {
-            let down = self.tiles() / self.across;
-            let plane = |side: usize| Plane { width: side * self.across, height: side * down, data: vec![0.0; side * side * self.tiles()] };
-            let (mut base, mut half) = (plane(8), plane(16));
-            let corner = |tile: usize| (tile % self.across, tile / self.across);
-            for tile in 0..self.tiles() {
-                let (left, top) = corner(tile);
-                self.base(tile, &mut base.data[8 * (top * base.width + left)..], base.width);
+            let mut plane = Plane { across: self.across, down: self.tiles() / self.across, data: vec![0.0; TILE * TILE * self.tiles()] };
+            for (tile, (levels, steps)) in self.levels.iter().zip(&self.steps).enumerate() {
+                let mut spots = [(0, 0, 0); 94];
+                let mut count = 0;
+                plane.runs(tile, |inside, at, length| {
+                    spots[count] = (inside, at, length);
+                    count += 1;
+                });
+                let scales = Layer::ALL.map(|layer| steps[layer as usize].map_or(0.0, |s| 0.5 * step_size(s)));
+                // The mean has no second quantiser, so its levels are whole steps.
+                plane.data[spots[0].1] = 2.0 * f32::from(levels[0]) * scales[0];
+                for (inside, at, length) in spots.into_iter().skip(1) {
+                    let scale = scales[usize::from(inside >= 64) + usize::from(inside >= 256)];
+                    for (out, &level) in plane.data[at..][..length].iter_mut().zip(&levels[inside..][..length]) {
+                        *out = f32::from(level) * scale;
+                    }
+                }
             }
             if self.patch {
-                self.patch_holes(&mut base);
+                self.patch_holes(&mut plane);
             }
-            for tile in 0..self.tiles() {
-                let (left, top) = corner(tile);
-                let mut ring = ringed::<8>(&base.data[8 * (top * base.width + left)..], base.width);
-                if !self.has(Layer::Middle, tile) {
-                    base.look_outside(&mut ring, (8 * left, 8 * top), 8);
-                }
-                let (start, stride) = (16 * (top * half.width + left), half.width);
-                grow::<8>(&ring, self.detail(tile, Layer::Middle), |y, [a, b, c, d]| {
-                    weave(a, b, &mut half.data[start + 2 * y * stride..][..16]);
-                    weave(c, d, &mut half.data[start + (2 * y + 1) * stride..][..16]);
-                });
-            }
-            for tile in 0..self.tiles() {
-                let (left, top) = corner(tile);
-                let mut ring = ringed::<16>(&half.data[16 * (top * half.width + left)..], half.width);
-                if !self.has(Layer::Fine, tile) {
-                    half.look_outside(&mut ring, (16 * left, 16 * top), 16);
-                }
-                let (left, top) = (TILE * left, TILE * top);
-                let wide = TILE.min(self.width - left);
-                grow::<16>(&ring, self.detail(tile, Layer::Fine), |y, quad| {
-                    let quad = quad.map(|part| part.map(to_pixel));
-                    for (i, pair) in quad.as_chunks::<2>().0.iter().enumerate() {
-                        let y = top + 2 * y + i;
-                        if y < self.height {
-                            let mut bytes = [0u8; TILE];
-                            weave(&pair[0], &pair[1], &mut bytes);
-                            let out = &mut pixels[y * self.width + left..][..wide];
-                            if let Some(out) = out.first_chunk_mut::<TILE>() {
-                                *out = bytes;
-                            } else {
-                                out.copy_from_slice(&bytes[..wide]);
-                            }
-                        }
-                    }
-                });
+            plane.wavelet(true);
+            for (out, row) in pixels.chunks_exact_mut(self.width).zip(plane.data.chunks_exact(TILE * self.across)) {
+                out.iter_mut().zip(row).for_each(|(out, &value)| *out = to_pixel(value + 128.0));
             }
         }
 
@@ -2279,53 +2453,22 @@ pub mod codec {
     }
 
     #[inline(always)]
-    fn split<const FROM: usize, const SIDE: usize>(from: &[i16], low: &mut [i16], detail: &mut [i16]) {
-        let rows = from.chunks_exact(2 * FROM).zip(low.as_chunks_mut::<SIDE>().0).zip(detail.chunks_exact_mut(3 * SIDE));
-        for ((pair, low), detail) in rows {
-            let (upper, lower) = pair.split_at(FROM);
-            let (upper, lower) = (upper.as_chunks::<2>().0, lower.as_chunks::<2>().0);
-            let bands = detail.as_chunks_mut::<SIDE>().0;
-            for x in 0..SIDE {
-                let ([a, b], [c, d]) = (upper[x], lower[x]);
-                low[x] = a + b + c + d;
-                bands[0][x] = a - b + c - d;
-                bands[1][x] = a + b - c - d;
-                bands[2][x] = a - b - c + d;
-            }
+    fn transform_all(image: &Image, across: usize, out: &mut [[f32; TILE * TILE]]) {
+        let (width, height) = (image.width(), image.height());
+        let mut plane = Plane { across, down: out.len() / across, data: Vec::with_capacity(TILE * TILE * out.len()) };
+        for y in 0..TILE * plane.down {
+            let row = &image.pixels()[y.min(height - 1) * width..][..width];
+            plane.data.extend(row.iter().map(|&v| f32::from(v) - 128.0));
+            plane.data.resize((y + 1) * TILE * across, f32::from(row[width - 1]) - 128.0);
         }
-    }
-
-    #[inline(always)]
-    fn transform(image: &Image, left: usize, top: usize) -> Levels {
-        let (mut pixels, mut half, mut out) = ([0i16; TILE * TILE], [0i16; 256], [0i16; TILE * TILE]);
-        let wide = TILE.min(image.width() - left);
-        for (y, row) in pixels.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
-            let from = &image.pixels()[(top + y).min(image.height() - 1) * image.width() + left..][..wide];
-            if let Some(from) = from.first_chunk::<TILE>() {
-                *row = from.map(i16::from);
-            } else {
-                *row = core::array::from_fn(|x| i16::from(from[x.min(wide - 1)]));
-            }
-        }
-        let (rough, fine) = out.split_at_mut(256);
-        split::<32, 16>(&pixels, &mut half, fine);
-        for v in &mut *fine {
-            *v *= 2;
-            }
-        let (low, detail) = rough.split_at_mut(64);
-        split::<16, 8>(&half, low, detail);
-        out
-    }
-
-    #[inline(always)]
-    fn transform_all(image: &Image, across: usize, out: &mut [Levels]) {
+        plane.wavelet(false);
         for (tile, out) in out.iter_mut().enumerate() {
-            *out = transform(image, tile % across * TILE, tile / across * TILE);
+            plane.runs(tile, |inside, at, length| out[inside..][..length].copy_from_slice(&plane.data[at..][..length]));
         }
     }
 
     #[target_feature(enable = "avx512f,avx512vl,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
-    fn transform_fast(image: &Image, across: usize, out: &mut [Levels]) {
+    fn transform_fast(image: &Image, across: usize, out: &mut [[f32; TILE * TILE]]) {
         transform_all(image, across, out);
     }
 
@@ -2342,8 +2485,10 @@ pub mod codec {
 
     #[derive(Clone)]
     pub struct Sender {
-        wanted: Vec<Levels>,
+        wanted: Vec<[f32; TILE * TILE]>,
         picture: Picture,
+        /// Whether base layers carry spares.
+        pub spare: bool,
         work: Box<Work>,
     }
 
@@ -2360,7 +2505,7 @@ pub mod codec {
 
         #[expect(clippy::unnecessary_wraps, reason = "keeps both constructors short")]
         fn build(image: &Image, picture: Picture) -> Option<Self> {
-            let mut wanted = vec![[0; TILE * TILE]; picture.tiles()];
+            let mut wanted = vec![[0.0; TILE * TILE]; picture.tiles()];
             if picture.fast {
                 // SAFETY: `fast` is only set when the CPU has every feature named on `transform_fast`.
                 unsafe { transform_fast(image, picture.across, &mut wanted) };
@@ -2376,7 +2521,7 @@ pub mod codec {
                 starts: [[[0; 4]; 16]; 4],
                 coded: vec![Coded::EMPTY],
             };
-            Some(Self { wanted, picture, work: Box::new(work) })
+            Some(Self { wanted, picture, spare: false, work: Box::new(work) })
         }
 
         #[must_use]
@@ -2385,53 +2530,26 @@ pub mod codec {
         }
 
         #[inline(always)]
-        fn aim<const SIDE: usize>(&mut self, tile: usize, ring: &Ringed, (slot, step): (usize, f32)) {
-            let span = if SIDE == 8 { Layer::Middle.span() } else { Layer::Fine.span() };
-            let rows = self.wanted[tile][span].chunks_exact(3 * SIDE).zip(self.work.targets[slot].chunks_exact_mut(3 * SIDE));
-            for (y, (wanted, out)) in rows.enumerate() {
-                let guess = lean::<SIDE>(ring, y);
-                let (wanted, out) = (wanted.as_chunks::<SIDE>().0, out.as_chunks_mut::<SIDE>().0);
-                let guess = [guess[0], guess[1], [0.0; SIDE]];
-                for ((out, wanted), guess) in out.iter_mut().zip(wanted).zip(&guess) {
-                    for x in 0..SIDE {
-                        out[x] = nearest((f32::from(wanted[x]) * 0.25 - guess[x]) * 64.0 / step);
-                    }
-                }
-            }
-        }
-
-        #[inline(always)]
         fn quantise(&mut self, packet: &Packet<'_>) {
-            let step = step_size(packet.step);
+            let (step, span) = (step_size(packet.step), packet.layer.span());
             for &tile in packet.tiles {
                 self.picture.steps[tile][packet.layer as usize] = Some(packet.step);
-            }
-            if packet.layer == Layer::Base {
-                for &tile in packet.tiles {
-                    for (level, &value) in self.picture.levels[tile][..64].iter_mut().zip(&self.wanted[tile]) {
-                        *level = nearest((f32::from(value) * 0.25 - MIDDLE_GRAY) / step) as i16;
-                    }
+                if packet.layer == Layer::Base {
+                    let (levels, wanted) = (&mut self.picture.levels[tile][..64], &self.wanted[tile]);
+                    trellis_base(&core::array::from_fn(|i| nearest(wanted[i] * 64.0 / step)), &TRAINED, levels);
+                    levels[0] = nearest(wanted[0] / step) as i16;
+                    let other = self.picture.partner(tile);
+                    self.picture.spares[other] = self.spare.then(|| pack_spare(&self.wanted[other]));
                 }
-                return;
             }
-            let mut left = packet.tiles;
+            let mut left = if packet.layer == Layer::Base { &[] } else { packet.tiles };
             while !left.is_empty() {
                 let count = if left.len() >= 4 { 4 } else { left.len().min(2) };
                 let (some, rest) = left.split_at(count);
                 left = rest;
-                for (slot, &tile) in some.iter().enumerate() {
-                    let mut low = [0.0; 64];
-                    self.picture.base(tile, &mut low, 8);
-                    let ring = ringed::<8>(&low, 8);
-                    if packet.layer == Layer::Middle {
-                        self.aim::<8>(tile, &ring, (slot, step));
-                    } else {
-                        let mut half = [0.0; 256];
-                        grow::<8>(&ring, self.picture.detail(tile, Layer::Middle), |y, [a, b, c, d]| {
-                            weave(a, b, &mut half[32 * y..][..16]);
-                            weave(c, d, &mut half[32 * y + 16..][..16]);
-                        });
-                        self.aim::<16>(tile, &ringed::<16>(&half, 16), (slot, step));
+                for (targets, &tile) in self.work.targets.iter_mut().zip(some) {
+                    for (out, value) in targets.iter_mut().zip(&self.wanted[tile][span.clone()]) {
+                        *out = nearest(value * 64.0 / step);
                     }
                 }
                 self.search(packet.layer, some);
@@ -2439,7 +2557,7 @@ pub mod codec {
         }
 
         fn search(&mut self, layer: Layer, tiles: &[usize]) {
-            let (side, span, tables) = (layer.side(), layer.span(), &TRAINED);
+            let (side, span, tables) = (layer.side(), layer.span(), &*TRAINED);
             let near = self.work.targets[..tiles.len()].iter().all(|t| t[..span.len()].iter().all(|v| v.unsigned_abs() < FAR - 192));
             if self.picture.fast && near {
                 // SAFETY: `fast` is only set when the CPU has every feature named on `trellis_wide`.
@@ -2484,15 +2602,37 @@ pub mod codec {
             if coded.len() < packet.tiles.len() {
                 coded.resize(packet.tiles.len(), Coded::EMPTY);
             }
+            let mut plain = PLAIN;
             for (&tile, coded) in packet.tiles.iter().zip(&mut *coded).rev() {
                 coded.fill(packet.layer, &self.picture.levels[tile][span.clone()]);
-                for &(signs, count) in coded.signs[..packet.layer.side()].iter().rev() {
-                    writer.bits(signs, count);
+                if let (Layer::Base, Some(spare)) = (packet.layer, self.picture.spares[self.picture.partner(tile)]) {
+                    writer.bits(spare.into(), SPARE_BITS);
+                }
+                for row in (0..packet.layer.side()).rev() {
+                    if packet.layer == Layer::Base {
+                        writer.bits(coded.signs[row].0, coded.signs[row].1);
+                        continue;
+                    }
+                    let (now, above) = (coded.details[row], if row > 0 { coded.details[row - 1] } else { (0, 0) });
+                    let mut left = now.0;
+                    while left != 0 {
+                        let i = left.ilog2();
+                        left ^= 1 << i;
+                        if plain > 0 {
+                            plain -= 1;
+                            writer.bits(now.1 >> i & 1, 1);
+                        } else {
+                            writer.coin(now.1 >> i & 1 == 1, MINUS[sign_place(i, now, above)]);
+                        }
+                    }
                 }
             }
             let shares = TRAINED.shares.as_flattened().first_chunk().unwrap();
             for coded in coded[..packet.tiles.len()].iter().rev() {
                 writer.sizes(coded, shares);
+            }
+            if packet.layer == Layer::Base {
+                writer.bits(self.spare.into(), 1);
             }
             writer.make_room(1);
         }
@@ -2529,6 +2669,22 @@ pub mod codec {
         }
     }
 
+    fn pack_spare(wanted: &[f32]) -> u16 {
+        SPARE.iter().fold(0, |sum, &(at, step, bits)| {
+            let half = 1 << (bits - 1);
+            sum << bits | (nearest(wanted[at] / step).clamp(-half, half - 1) + half).cast_unsigned() as u16
+        })
+    }
+
+    fn open_spare(mut spare: u16) -> [(usize, f32); 3] {
+        let mut out = SPARE.map(|(at, step, bits)| (at, step, bits));
+        for (_, step, bits) in out.iter_mut().rev() {
+            *step *= f32::from(spare & ((1 << *bits) - 1)) - f32::from(1u8 << (*bits - 1));
+            spare >>= *bits;
+        }
+        out.map(|(at, value, _)| (at, value))
+    }
+
     #[inline(always)]
     const fn nearest(value: f32) -> i32 {
         const SHIFT: f32 = 12_582_912.0;
@@ -2541,6 +2697,37 @@ pub mod codec {
         let value = (value + 0.5).max(0.0).min(255.0);
         let near = value + SHIFT;
         (near.to_bits() - (near - SHIFT > value) as u32) as u8
+    }
+
+    /// The best levels for the base layer, whose 64 values are too tangled for SIMD. Leaves the mean alone.
+    fn trellis_base(target: &[i32; 64], tables: &Tables, out: &mut [i16]) {
+        let (mut paths, mut steps) = ([const { (1u64 << 50, Near([[0; 11]; 10])) }; 4], [[(0, 0); 4]; 64]);
+        paths[0].0 = 0;
+        for (i, &target) in target.iter().enumerate().skip(1) {
+            let mut best = [(u64::MAX, 0, 0); 4];
+            for (from, (cost, near)) in (0..4).zip(&paths) {
+                let prices = &tables.prices[near.table(i, from)];
+                for odd in 0..2 {
+                    let (more, level) = weigh(target.unsigned_abs(), ((from >> 1).into(), odd.into()), prices);
+                    let (cost, best) = (cost.saturating_add(more), &mut best[usize::from(follow(from, odd))]);
+                    if cost < best.0 {
+                        *best = (cost, from, level);
+                    }
+                }
+            }
+            steps[i] = best.map(|(_, from, level)| (from, level));
+            paths = best.map(|(cost, from, level)| {
+                let mut near = paths[usize::from(from)].1.clone();
+                near.learn(i, level);
+                (cost, near)
+            });
+        }
+        let mut at = (0..4).min_by_key(|&at| paths[at].0).unwrap_or(0);
+        for i in (1..64).rev() {
+            let (from, level) = steps[i][at];
+            out[i] = if target[i] < 0 { -level.cast_signed() } else { level.cast_signed() };
+            at = usize::from(from);
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -2564,7 +2751,7 @@ pub mod codec {
             for (x, step) in steps.iter_mut().enumerate() {
                 let target = target[x % 3 * side + x / 3].unsigned_abs();
                 let mut far = None;
-                let row = tables.rows.get(target as usize).unwrap_or_else(|| far.insert(Row::far(target, &tables.prices)));
+                let row = tables.row((target, usize::from(x % 3 == 2)), &mut far);
                 let old = paths;
                 let place = old.map(|path| {
                     let last = path.recent.to_le_bytes().map(u16::from);
@@ -2662,7 +2849,7 @@ pub mod codec {
                     for j in 0..N {
                         let target = work.targets[j][(3 * y + b) * SIDE + x].unsigned_abs();
                         let mut far = None;
-                        let row = tables.rows.get(target as usize).unwrap_or_else(|| far.insert(Row::far(target, &tables.prices)));
+                        let row = tables.row((target, usize::from(b == 2)), &mut far);
                         let near = _mm_add_epi32(pick(load(&work.above[j][3 * x + b]), cost[j]), ahead[j]);
                         let near = _mm256_castsi128_si256(_mm_min_epu32(near, _mm_set1_epi32(63)));
                         let near = _mm512_castsi256_si512(_mm256_permutevar8x32_epi32(near, spread));
@@ -3664,6 +3851,8 @@ pub mod packet {
         /// Packets of a layer take turns through its four codes.
         pub codes: [[Code; 4]; 3],
         pub steps: [u8; 3],
+        /// Whether previews carry spares of each other.
+        pub spare: bool,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -3694,6 +3883,7 @@ pub mod packet {
     #[must_use]
     pub fn send(image: &Image, number: u8, plan: &Plan) -> Option<Sent> {
         let mut sender = Sender::new(image)?;
+        sender.spare = plan.spare;
         let count = sender.picture().tiles();
         if count > MOST || plan.tiles.iter().any(|&each| each.count_ones() > 1 || usize::from(each) > MOST) {
             return None;
@@ -4223,7 +4413,7 @@ pub mod choose {
     #![expect(clippy::cast_precision_loss, reason = "tiles, bytes and symbols stay far below 2^53")]
     #![expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a packet's length is small and positive")]
     #![expect(clippy::suboptimal_flops, reason = "plain formulas read better, and this runs once per picture")]
-    use crate::codec::{Layer, Packet, Picture, STEPS, Sender, TILE};
+    use crate::codec::{Layer, Packet, Picture, SPARE_BITS, STEPS, Sender, TILE};
     use crate::coding::Rate;
     use crate::image::Image;
     use crate::packet::{Code, Header, LONGEST, MOST, PAYLOAD_AT, Plan, Sent, send};
@@ -4386,7 +4576,8 @@ pub mod choose {
         bytes: [Vec<Vec<f64>>; 3],
         shared: [Vec<f64>; 3],
         errors: [Vec<Vec<f64>>; 3],
-        holes: [Vec<f64>; 3],
+        /// Without spares, then with them.
+        holes: [[Vec<f64>; 3]; 2],
     }
 
     impl Study {
@@ -4425,24 +4616,30 @@ pub mod choose {
             let (mut order, mut r) = (all, Rng::new(6, 6));
             (1..tiles).for_each(|i| order.swap(i, r.below(i + 1)));
             let whole = error(sender.picture())?;
+            let plain = sender.picture().clone();
+            sender.spare = true;
+            sender.pack(&Packet { layer: Layer::Base, step: MIDDLING, tiles: &order }, &mut Vec::new())?;
             let parts: Vec<(usize, usize)> = [8, 4, 2].into_iter().flat_map(|share| (0..share).map(move |part| (share, part))).collect();
-            let torn = on_all_cores(parts.len(), |job| {
-                let ((share, part), mut torn) = (parts[job], sender.picture().clone());
+            let torn = on_all_cores(2 * parts.len(), |job| {
+                let (share, part) = parts[job / 2];
+                let mut torn = [&plain, sender.picture()][job % 2].clone();
                 order.iter().skip(part).step_by(share).for_each(|&tile| torn.forget(Layer::Base, tile));
                 error(&torn)
             });
-            let mut holes = [8, 4, 2].map(|_| vec![0.0; tiles]);
-            for ((share, part), torn) in parts.into_iter().zip(torn) {
-                let (hole, torn) = (&mut holes[3 - share.ilog2() as usize], torn?);
+            let mut holes = [(); 2].map(|()| [(); 3].map(|()| vec![0.0; tiles]));
+            for (job, torn) in torn.into_iter().enumerate() {
+                let (share, part) = parts[job / 2];
+                let (hole, torn) = (&mut holes[job % 2][3 - share.ilog2() as usize], torn?);
                 order.iter().skip(part).step_by(share).for_each(|&tile| hole[tile] = torn[tile] - whole[tile]);
             }
             let pixels = image.pixels().len() as f64;
             Some(Self { picture: sender.picture().clone(), pixels, blank, bytes, shared, errors, holes })
         }
 
-        fn choices(&self, layer: Layer, losses: &[Vec<[f64; CODES.len()]>], cycles: &[[usize; 4]]) -> Vec<Vec<Choice>> {
+        fn choices(&self, (layer, spares): (Layer, bool), losses: &[Vec<[f64; CODES.len()]>], cycles: &[[usize; 4]]) -> Vec<Vec<Choice>> {
             let mut out = vec![vec![Choice { air: 0.0, error: 0.0, tiles: 0, codes: [CODES[0]; 4], step: 0 }]; cycles.len()];
             let (tiles, layer_at) = (self.picture.tiles(), layer as usize);
+            let extra = if spares && layer == Layer::Base { f64::from(SPARE_BITS) / 8.0 } else { 0.0 };
             let mut group = Vec::new();
             for step in 0..STEPS {
                 let at = usize::from(step);
@@ -4450,7 +4647,7 @@ pub mod choose {
                 let before = if layer_at == 0 { &self.blank } else { &self.errors[layer_at - 1][usize::from(MIDDLING)] };
                 let gain = |tile: usize| before[tile] - errors[tile];
                 // Neighbours can hide a hole in the base. With every tile lost there are none, and the layer did nothing.
-                let harm = |tile: usize| match (layer, &self.holes) {
+                let harm = |tile: usize| match (layer, &self.holes[usize::from(spares)]) {
                     (Layer::Base, [a, b, c]) => [a[tile], b[tile], c[tile], gain(tile)],
                     _ => [gain(tile); 4],
                 };
@@ -4462,7 +4659,7 @@ pub mod choose {
                         let Ok(place) = u16::try_from(number) else { return out };
                         let header = Header { layer, rate: Rate::Half, each, group: place, bytes: 0, step, image: 0 };
                         let _ = header.tiles(&self.picture, &mut group);
-                        let bytes = group.iter().map(|&t| alone[t]).sum::<f64>() - shared * (group.len() - 1) as f64;
+                        let bytes = group.iter().map(|&t| alone[t] + extra).sum::<f64>() - shared * (group.len() - 1) as f64;
                         let Some(bytes) = (0..=LONGEST).nth(bytes.round() as usize) else { continue 'size };
                         let share = group.len() as f64 / tiles as f64;
                         let harm = group.iter().fold(Harm::default(), |sum, &tile| sum.plus(1.0, &Harm { share: 0.0, at: harm(tile) }));
@@ -4507,7 +4704,9 @@ pub mod choose {
                     cycles.extend((a + 1..CODES.len()).flat_map(|b| [[a, b, b, b], [a, b, a, b], [a, a, b, a]]));
                 }
             }
-            let mut options = Layer::ALL.map(|layer| self.choices(layer, &losses, &cycles));
+            // On a steady link packets hardly ever get lost, so spares would only take up room.
+            let spare = matches!(air, Air::Fading(_));
+            let mut options = Layer::ALL.map(|layer| self.choices((layer, spare), &losses, &cycles));
             if protection == Protection::Unequal {
                 options = options.map(|all| vec![all.concat()]);
             }
@@ -4528,7 +4727,7 @@ pub mod choose {
                     }
                 }
             }
-            Plan { tiles: best.map(|c| c.tiles), codes: best.map(|c| c.codes), steps: best.map(|c| c.step) }
+            Plan { tiles: best.map(|c| c.tiles), codes: best.map(|c| c.codes), steps: best.map(|c| c.step), spare }
         }
 
         /// Plans and sends the picture, planning again with less room until the real packets fit the budget.

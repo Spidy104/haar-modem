@@ -107,8 +107,8 @@ const PIXELS: [(&str, &str); 3] = [
 ];
 
 const CODEC: [(&str, &str); 2] = [
-    ("sipi", "63b85410c93418568bbefbff76ffc98b7d8960fa3f2114d7acbccfd61ab2d256"),
-    ("rawzor", "ae6de234baea8638c1fd8ba8597e68f45ad58183edbd4517ecaa8e9207a81670"),
+    ("sipi", "1fe046c40c418e4edb1b1504b03a9a6acb70939abed2576e704126e13bdb8f48"),
+    ("rawzor", "7ef8ef5ef460fb5bac1d1c2e75ea70a3750181fbbb81ad25e3e16e2a14c0d3f8"),
 ];
 
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/out.png");
@@ -373,7 +373,7 @@ fn side_by_side(shown: &[&Image]) -> Option<Image> {
     Image::new(shown.len() * width, height, (0..height).flat_map(row).collect())
 }
 
-const PLAN: Plan = Plan { tiles: [4, 4, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::TwoThirds); 4], [Code::once(Rate::TwoThirds); 4]], steps: [7; 3] };
+const PLAN: Plan = Plan { tiles: [4, 4, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::TwoThirds); 4], [Code::once(Rate::TwoThirds); 4]], steps: [7; 3], spare: true };
 const GROUPS: [(Layer, usize); 3] = [(Layer::Base, 4), (Layer::Middle, 4), (Layer::Fine, 2)];
 
 #[expect(clippy::cast_precision_loss, reason = "display only")]
@@ -1045,6 +1045,7 @@ fn codec_fingerprint(images: &[Image], start: fn(&Image) -> Option<Sender>) -> O
         let mut hash = Sha256::default();
         for step in 0..STEPS {
             let mut sender = start(image)?;
+            sender.spare = step % 2 == 1;
             for (layer, each) in GROUPS {
                 for (_, bytes) in compress(&mut sender, layer, each, step) {
                     hash.update(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
@@ -1089,6 +1090,7 @@ fn check_codec() -> Result<(), String> {
         };
         let image = image.ok_or("bad image")?;
         let [mut sender, mut plain] = [Sender::new(&image).ok_or("bad image")?, Sender::portable(&image).ok_or("bad image")?];
+        (sender.spare, plain.spare) = (round % 2 == 1, round % 2 == 1);
         let mut receiver = [Picture::blank(width, height).ok_or("bad image")?, Picture::portable(width, height).ok_or("bad image")?];
         for layer in Layer::ALL {
             let step = u8::try_from(r.below(usize::from(STEPS))).unwrap_or(0);
@@ -1112,6 +1114,7 @@ fn check_codec() -> Result<(), String> {
     ensure(true, "600 random pictures: fast equals portable, packets decode alone, a quarter of them missing")?;
     let image = synthetic(PATTERNS[7].1, 128, 64).ok_or("bad image")?;
     let mut sender = Sender::new(&image).ok_or("bad image")?;
+    sender.spare = true;
     let clean: Vec<_> = GROUPS.iter().map(|&(layer, each)| (layer, compress(&mut sender, layer, each, 6))).collect();
     let mut targets = [Picture::blank(128, 64).ok_or("bad image")?, Picture::portable(128, 64).ok_or("bad image")?];
     let mut fooled = [0u32; 2];
@@ -1264,7 +1267,7 @@ fn check_packets() -> Result<(), String> {
         let image = synthetic(PATTERNS[round % 8].1, width, height).ok_or("bad image")?;
         let mut any = || u8::try_from(r.below(16)).unwrap_or(0);
         let tiles = [0; 3].map(|_: u8| 1 << (any() % 6));
-        let plan = Plan { tiles, codes: [0; 3].map(|_: u8| [Code::once(Rate::ALL[usize::from(any()) % 5]); 4]), steps: [0; 3].map(|_: u8| any()) };
+        let plan = Plan { tiles, codes: [0; 3].map(|_: u8| [Code::once(Rate::ALL[usize::from(any()) % 5]); 4]), steps: [0; 3].map(|_: u8| any()), spare: any() % 2 == 1 };
         let number = any();
         let sent = packet::send(&image, number, &plan).ok_or("the picture was refused")?;
         let line = channel(sent.stream.bytes(), f64::INFINITY, 1);
@@ -1309,14 +1312,14 @@ fn check_packets() -> Result<(), String> {
         };
         kinds[kind] += 1;
     }
-    ensure(kinds == [0, 1_410, 6_226, 35_360, 17_000, 4], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
+    ensure(kinds == [0, 1_533, 6_306, 35_230, 16_925, 6], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
     ensure(full.picture().image() == whole, "and none of them changed the picture")?;
 
     for (db, copies, fading) in [(-1.7, 2, false), (-3.5, 3, false), (2.0, 2, true), (2.0, 3, true)] {
-        let [lost, planned] = copies_lost(&image, copies, (db, fading)).ok_or("bad image")?;
+        let (lost, [most, planned, least]) = copies_lost(&image, copies, (db, fading)).ok_or("bad image")?;
         let what = if fading { "fading around" } else { "steady noise at" };
         let text = format!("{copies} added copies, {what} {db} dB: {lost:.2}% lost, the chooser expects {planned:.2}%");
-        ensure((lost - planned).abs() < 3.0, &text)?;
+        ensure((least..=most).contains(&lost), &format!("{text}, {least:.2} to {most:.2}% within 0.15 dB"))?;
     }
 
     let lost = header_failures(-2.0, 100_000);
@@ -1324,17 +1327,20 @@ fn check_packets() -> Result<(), String> {
     check_holes()
 }
 
-/// The share of packets lost for good when everything is sent `copies` times, and the chooser's guess, in percent.
+/// The share of packets lost for good when everything is sent `copies` times, and the chooser's guess, in percent, for 0.15 dB
+/// more noise, for the real noise, and for 0.15 dB less.
 #[expect(clippy::cast_precision_loss, reason = "a few thousand packets")]
-fn copies_lost(image: &Image, copies: u8, (db, fading): (f64, bool)) -> Option<[f64; 2]> {
-    let plan = Plan { tiles: [2, 0, 0], codes: [[Code { rate: Rate::Half, copies }; 4]; 3], steps: [7; 3] };
+fn copies_lost(image: &Image, copies: u8, (db, fading): (f64, bool)) -> Option<(f64, [f64; 3])> {
+    let plan = Plan { tiles: [2, 0, 0], codes: [[Code { rate: Rate::Half, copies }; 4]; 3], steps: [7; 3], spare: false };
     let sent = packet::send(image, 0, &plan)?;
     let (clean, starts) = (clean_line(&sent.stream), sent.starts());
     let count = starts.len() / usize::from(copies);
     let fades = if fading { choose::fades(db) } else { vec![db] };
-    let strengths = choose::strengths(&fades, copies);
-    let guess = |&(_, h): &(usize, Header)| strengths.iter().map(|&(db, chance)| chance * choose::loss(h.rate, usize::from(h.bytes) + 2, db)).sum::<f64>();
-    let planned = sent.frames[..count].iter().map(guess).sum::<f64>() / count as f64;
+    let planned = [-0.15, 0.0, 0.15].map(|off| {
+        let strengths = choose::strengths(&fades.iter().map(|db| db + off).collect::<Vec<_>>(), copies);
+        let guess = |&(_, h): &(usize, Header)| strengths.iter().map(|&(db, chance)| chance * choose::loss(h.rate, usize::from(h.bytes) + 2, db)).sum::<f64>();
+        100.0 * sent.frames[..count].iter().map(guess).sum::<f64>() / count as f64
+    });
     let lost = count_on_all_threads(|stream| {
         let (mut r, mut noise, mut hiss) = (Rng::new(27, stream), Noise::new(28, stream), vec![0.0; clean.len()]);
         let once = |_: u32| {
@@ -1350,7 +1356,7 @@ fn copies_lost(image: &Image, copies: u8, (db, fading): (f64, bool)) -> Option<[
         };
         (0..20).map(once).sum()
     });
-    Some([100.0 * lost as f64 / (320 * count) as f64, 100.0 * planned])
+    Some((100.0 * lost as f64 / (320 * count) as f64, planned))
 }
 
 fn header_failures(db: f64, count: u64) -> u64 {
@@ -1424,7 +1430,7 @@ fn check_sync() -> Result<(), String> {
             let (width, height) = (1 + r.below(150), 1 + r.below(150));
             let code = Code { rate: Rate::ALL[r.below(5)], copies: u8::try_from(1 + r.below(3)).ok()? };
             let image = synthetic(PATTERNS[round % 8].1, width, height)?;
-            let sent = packet::send(&image, 5, &Plan { tiles: [1 << r.below(5); 3], codes: [[code; 4]; 3], steps: [7; 3] })?;
+            let sent = packet::send(&image, 5, &Plan { tiles: [1 << r.below(5); 3], codes: [[code; 4]; 3], steps: [7; 3], spare: true })?;
             let (mut recording, places) = scatter(&sent, &mut r);
             let mut receiver = Receiver::new(width, height, 5)?;
             let heard = listen(&mut receiver, &recording);
@@ -1507,22 +1513,23 @@ fn check_found(image: &Image) -> Result<(), String> {
 }
 
 fn check_holes() -> Result<(), String> {
-    let mut gains = Vec::new();
+    let (mut list, mut better) = (Vec::new(), true);
     for name in ["clouds", "ramp"] {
         let image = find_image(name)?;
-        let sent = packet::send(&image, 0, &PLAN).ok_or("the picture was refused")?;
-        let mut receiver = Receiver::new(256, 256, 0).ok_or("bad image")?;
-        let starts: Vec<usize> = sent.frames.iter().filter(|(_, h)| h.group % 8 != 5).map(|&(at, _)| at).collect();
-        receiver.receive_all(&clean_line(&sent.stream), &starts);
-        let [patched, gray] = [true, false].map(|patch| {
-            receiver.picture().patch = patch;
-            receiver.picture().image().and_then(|got| image.psnr(&got)).unwrap_or(0.0)
-        });
-        gains.push((name, gray, patched));
+        let mut got = [0.0; 3];
+        for (i, got) in got.iter_mut().enumerate() {
+            let sent = packet::send(&image, 0, &packet::Plan { spare: i == 2, ..PLAN }).ok_or("the picture was refused")?;
+            let mut receiver = Receiver::new(256, 256, 0).ok_or("bad image")?;
+            let starts: Vec<usize> = sent.frames.iter().filter(|(_, h)| h.group % 8 != 5).map(|&(at, _)| at).collect();
+            receiver.receive_all(&clean_line(&sent.stream), &starts);
+            receiver.picture().patch = i > 0;
+            *got = receiver.picture().image().and_then(|got| image.psnr(&got)).unwrap_or(0.0);
+        }
+        // Neighbours predict a plain ramp perfectly, which a rounded spare can't.
+        better &= got[0] < got[1].min(got[2]) && (name == "ramp" || got[1] < got[2]);
+        list.push(format!("{name} {:.1}, {:.1}, {:.1} dB", got[0], got[1], got[2]));
     }
-    let better = gains.iter().all(|(_, gray, patched)| patched > gray);
-    let list: Vec<String> = gains.iter().map(|(n, g, p)| format!("{n} {g:.1} to {p:.1} dB")).collect();
-    ensure(better, &format!("filling lost tiles from their neighbours beats plain gray: {}", list.join(", ")))
+    ensure(better, &format!("lost tiles drawn gray, from their neighbours, and from spares: {}", list.join("; ")))
 }
 
 struct TempDir(PathBuf);
