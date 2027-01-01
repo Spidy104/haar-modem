@@ -34,7 +34,7 @@ const SETS: [(&str, &str, &str); 5] = [
     ("sipi", "quick check", "research use; many copyrights unknown (sipi.usc.edu/database)"),
     ("rawzor", "tuning only", "redistribution allowed, no selling, mark changes (imagecompression.info)"),
     ("kodak", "final test only", "site author's understanding: unrestricted usage (r0k.us/graphics/kodak)"),
-    ("clic", "final test of round three only", "not verified by its makers, so for local tests only (archive.compression.cc/datasets)"),
+    ("clic", "final test only", "not verified by its makers, so for local tests only (archive.compression.cc/datasets)"),
 ];
 
 macro_rules! kodak {
@@ -474,7 +474,7 @@ fn numbered(image: &Image) -> Option<Image> {
 /// What `deliver` measures, with PSNR for errors, for each way to protect a picture.
 type Scores = [[f64; 5]; 4];
 
-/// Compares ways to protect the layers, with the rules in PLAN.md.
+/// Compares ways to protect the layers, with the same pictures, noise and airtime for each.
 fn experiment(set: &str) -> Result<(), String> {
     const PLANS: [Protection; 4] = [Protection::Equal, Protection::Mixed, Protection::Unequal, Protection::Flat];
     const UNSURE: [f64; 10] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
