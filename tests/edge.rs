@@ -233,6 +233,15 @@ fn png_uses_every_filter_and_catches_every_flipped_bit() {
 }
 
 #[test]
+fn our_own_png_files_come_back_exactly() {
+    let big = if cfg!(miri) { (40, 3) } else { (255, 257) };
+    for (width, height) in [(1, 1), (1, 9), (9, 1), (254, 1), big, (big.0 + 1, big.1)] {
+        let image = synthetic(Pattern::White, width, height).unwrap();
+        assert_eq!(Image::open(&image.to_png()), Some(image), "{width}x{height}");
+    }
+}
+
+#[test]
 fn tiff_rejects_what_it_cannot_read() {
     let tags = [(256, 2), (257, 1), (258, 8), (259, 1), (262, 1), (273, 106), (277, 1), (279, 2)];
     let build = |change: Option<(usize, u32)>| {

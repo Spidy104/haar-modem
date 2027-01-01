@@ -109,7 +109,7 @@ const CODEC: [(&str, &str); 2] = [
     ("rawzor", "ae6de234baea8638c1fd8ba8597e68f45ad58183edbd4517ecaa8e9207a81670"),
 ];
 
-const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/out.pgm");
+const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/out.png");
 
 const USAGE: &str = "haar-modem <command>
   fetch                 list the picture sets and verify what is on disk (no network)
@@ -118,7 +118,7 @@ const USAGE: &str = "haar-modem <command>
   send <image> <dB>     plan it for that much noise, send it as packets, and as raw pixels to compare
                         ('inf' for no noise)
                         an image is a file or a name such as bridge, 5.1.12 or kodim05
-                        the result is saved to data/out.pgm
+                        the result is saved to data/out.png
   send <set>            test equal against unequal protection on all of sipi or rawzor
   check                 every bulk check, the error-rate table, then the benchmarks";
 
@@ -499,7 +499,7 @@ fn experiment(set: &str) -> Result<(), String> {
 }
 
 fn save(image: &Image, what: &str) -> Result<(), String> {
-    fs::create_dir_all(DATA).and_then(|()| fs::write(OUT, image.to_pgm())).map_err(|e| format!("{OUT}: {e}"))?;
+    fs::create_dir_all(DATA).and_then(|()| fs::write(OUT, image.to_png())).map_err(|e| format!("{OUT}: {e}"))?;
     println!("{what}: {OUT}");
     Ok(())
 }

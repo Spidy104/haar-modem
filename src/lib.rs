@@ -346,7 +346,12 @@ pub mod image {
             };
             let (b"IHDR", header) = chunk()? else { return None };
             let (width, header) = header.split_first_chunk()?;
-            let (height, b"\x08\x02\0\0\0") = header.split_first_chunk()? else { return None };
+            let (height, kind) = header.split_first_chunk()?;
+            let channels = match kind {
+                b"\x08\0\0\0\0" => 1,
+                b"\x08\x02\0\0\0" => 3,
+                _ => return None,
+            };
             let number = |bytes: &[u8; 4]| usize::try_from(u32::from_be_bytes(*bytes)).ok();
             let (width, height) = (number(width)?, number(height)?);
             let count = width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_PIXELS)?;
@@ -361,7 +366,7 @@ pub mod image {
             }
             let (&[method, flags], packed) = packed.split_first_chunk()?;
             let (packed, sum) = packed.split_last_chunk()?;
-            let size = 3 * count + height;
+            let size = channels * count + height;
             let header_ok = method & 15 == 8 && flags & 32 == 0 && u16::from_be_bytes([method, flags]) % 31 == 0;
             if !header_ok || size / MAX_RATIO > packed.len() {
                 return None;
@@ -370,16 +375,47 @@ pub mod image {
             if inflate(packed, &mut raw)? != packed.len() || adler32(&raw) != u32::from_be_bytes(*sum) {
                 return None;
             }
-            let stride = 3 * width;
+            let stride = channels * width;
             let mut above = vec![0; stride];
             let mut pixels = Vec::with_capacity(count);
             for row in raw.chunks_exact_mut(stride + 1) {
                 let (filter, row) = row.split_first_mut()?;
-                unfilter(*filter, &above, row)?;
-                pixels.extend(row.as_chunks().0.iter().map(|&rgb| gray(rgb)));
+                if channels == 1 {
+                    unfilter::<1>(*filter, &above, row)?;
+                    pixels.extend_from_slice(row);
+                } else {
+                    unfilter::<3>(*filter, &above, row)?;
+                    pixels.extend(row.as_chunks().0.iter().map(|&rgb| gray(rgb)));
+                }
                 above.copy_from_slice(row);
             }
             Self::new(width, height, pixels)
+        }
+
+        /// Stored without compression, so it opens anywhere and needs no encoder.
+        #[must_use]
+        pub fn to_png(&self) -> Vec<u8> {
+            let word = |n: usize| u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes();
+            let raw: Vec<u8> = self.pixels.chunks(self.width).flat_map(|row| core::iter::once(&0).chain(row)).copied().collect();
+            let mut packed = vec![0x78, 0x01];
+            let blocks = raw.len().div_ceil(65_535);
+            for (i, block) in (1..).zip(raw.chunks(65_535)) {
+                let size = u16::try_from(block.len()).unwrap_or(u16::MAX);
+                packed.push(u8::from(i == blocks));
+                packed.extend([size, !size].into_iter().flat_map(u16::to_le_bytes));
+                packed.extend_from_slice(block);
+            }
+            packed.extend(adler32(&raw).to_be_bytes());
+            let header = [&word(self.width)[..], &word(self.height), b"\x08\0\0\0\0"].concat();
+            let mut out = b"\x89PNG\r\n\x1A\n".to_vec();
+            for (kind, data) in [(b"IHDR", header), (b"IDAT", packed), (b"IEND", Vec::new())] {
+                out.extend(word(data.len()));
+                let start = out.len();
+                out.extend_from_slice(kind);
+                out.extend(data);
+                out.extend(crc32(&out[start..]).to_be_bytes());
+            }
+            out
         }
 
         #[must_use]
@@ -426,9 +462,9 @@ pub mod image {
         }
     }
 
-    fn unfilter(filter: u8, above: &[u8], row: &mut [u8]) -> Option<()> {
-        let (mut left, mut corner) = ([0u8; 3], [0u8; 3]);
-        let pixels = above.as_chunks::<3>().0.iter().zip(row.as_chunks_mut::<3>().0);
+    fn unfilter<const N: usize>(filter: u8, above: &[u8], row: &mut [u8]) -> Option<()> {
+        let (mut left, mut corner) = ([0u8; N], [0u8; N]);
+        let pixels = above.as_chunks::<N>().0.iter().zip(row.as_chunks_mut::<N>().0);
         match filter {
             0 => {}
             1 => pixels.for_each(|(_, x)| {
