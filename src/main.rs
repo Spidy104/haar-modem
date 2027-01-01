@@ -421,8 +421,8 @@ fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, Range<u32>)) -> O
     let mut hiss = vec![0.0; clean.len()];
     let (mut total, count) = ([0.0; 5], f64::from(seeds.end - seeds.start));
     for seed in seeds {
-        let (mut line, mut fades) = (clean.clone(), Rng::new(81, seed.into()));
-        Noise::new(80, seed.into()).fill(&mut hiss);
+        let (mut line, mut fades) = (clean.clone(), Rng::new(91, seed.into()));
+        Noise::new(90, seed.into()).fill(&mut hiss);
         for (at, header) in &sent.frames {
             let part = 2 * at..2 * (at + header.symbols());
             let db = match air {
