@@ -15,6 +15,7 @@ use haar_modem::sha256::{Sha256, hex};
 use haar_modem::sync::{Burst, add_burst, fits, listen};
 use haar_modem::wave::{DELAY, Matched, SAMPLES, Shaper};
 use haar_modem::zip::{Member, members};
+use std::ops::Range;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
@@ -120,7 +121,7 @@ const USAGE: &str = "haar-modem <command>
                         ('inf' for no noise)
                         an image is a file or a name such as bridge, 5.1.12 or kodim05
                         the result is saved to data/out.png
-  send <set>            test equal against unequal protection on all of sipi or rawzor
+  send <set>            test equal against unequal protection on all of sipi, rawzor or kodak
   check                 every bulk check, the error-rate table, then the benchmarks";
 
 fn main() -> ExitCode {
@@ -414,15 +415,16 @@ fn send(name: &str, db: &str) -> Result<(), String> {
     save(&side_by_side(&[&image, &got, &raw]).ok_or("too large to show")?, "original, packets, raw pixels")
 }
 
-/// The mean square error over many deliveries. Every plan hears the same noise and fades.
+/// The mean square error over many deliveries, with lost tiles patched from their neighbours and with gray ones.
+/// Then the share of tiles that arrive without each layer. Every plan hears the same noise and fades.
 #[expect(clippy::cast_precision_loss, reason = "32 random bits fit")]
-fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, u32)) -> Option<f64> {
+fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, Range<u32>)) -> Option<[f64; 5]> {
     let (clean, starts) = (clean_line(&sent.stream), sent.starts());
     let mut hiss = vec![0.0; clean.len()];
-    let mut total = 0.0;
-    for seed in 0..seeds {
-        let (mut line, mut fades) = (clean.clone(), Rng::new(51, seed.into()));
-        Noise::new(50, seed.into()).fill(&mut hiss);
+    let (mut total, count) = ([0.0; 5], f64::from(seeds.end - seeds.start));
+    for seed in seeds {
+        let (mut line, mut fades) = (clean.clone(), Rng::new(81, seed.into()));
+        Noise::new(80, seed.into()).fill(&mut hiss);
         for (at, header) in &sent.frames {
             let part = 2 * at..2 * (at + header.symbols());
             let db = match air {
@@ -434,9 +436,16 @@ fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, u32)) -> Option<f
         }
         let mut receiver = Receiver::new(image.width(), image.height(), 0)?;
         receiver.receive_all(&line, &starts);
-        total += image.mean_square(&receiver.picture().image()?)?;
+        let tiles = receiver.picture().tiles();
+        let missing = Layer::ALL.map(|layer| (0..tiles).filter(|&tile| !receiver.picture().has(layer, tile)).count() as f64 / tiles as f64);
+        let [patched, gray] = [true, false].map(|patch| {
+            receiver.picture().patch = patch;
+            receiver.picture().image().and_then(|got| image.mean_square(&got))
+        });
+        let [base, middle, fine] = missing;
+        total.iter_mut().zip([patched?, gray?, base, middle, fine]).for_each(|(total, new)| *total += new / count);
     }
-    Some(total / f64::from(seeds))
+    Some(total)
 }
 
 /// The mean and a 95% interval from resampling the pictures.
@@ -448,13 +457,13 @@ fn interval(gains: &[f64]) -> [f64; 3] {
     [gains.iter().sum::<f64>() / n, means[250], means[9_749]]
 }
 
+/// What `deliver` measures, with PSNR for errors, for each way to protect a picture.
+type Scores = [[f64; 5]; 4];
+
 /// Compares ways to protect the layers, with the rules in PLAN.md.
 fn experiment(set: &str) -> Result<(), String> {
     const PLANS: [Protection; 4] = [Protection::Equal, Protection::Mixed, Protection::Unequal, Protection::Flat];
     const UNSURE: [f64; 10] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
-    if set == "kodak" {
-        return Err("kodak is locked until the final experiment, so nothing gets tuned on it".into());
-    }
     let images = if set == "rawzor" { tuning_pictures()? } else { decode_all(&unpack(&read_set(set)).ok_or("damaged file")?, threads())? };
     if images.is_empty() {
         return Err(format!("run: fetch {set}"));
@@ -472,11 +481,14 @@ fn experiment(set: &str) -> Result<(), String> {
             let (Some(&(_, air, budget)), image, study) = (points.get(i / images.len()), &images[i % images.len()], &studies[i % images.len()]) else {
                 return Some(done);
             };
-            let seeds = u32::try_from(200 * 65_536 / image.pixels().len()).ok()?.next_multiple_of(10).max(20);
-            let mut scores = [0.0; 4];
+            // Each picture gets its own noise, so luck averages out over pictures. Starts are multiples of 10 for `UNSURE`.
+            let (seeds, first) = (u32::try_from(200 * 65_536 / image.pixels().len()).ok()?.next_multiple_of(10).max(20), u32::try_from(1_000 * (i % images.len())).ok()?);
+            let mut scores = [[0.0; 5]; 4];
             for (score, plan) in scores.iter_mut().zip(PLANS) {
                 let (_, packets) = study.send(image, (air, budget), plan)?;
-                *score = 10.0 * (65_025.0 / deliver(image, &packets, (air, seeds))?).log10();
+                let [patched, gray, missing @ ..] = deliver(image, &packets, (air, first..first + seeds))?;
+                let [patched, gray] = [patched, gray].map(|error| 10.0 * (65_025.0 / error).log10());
+                *score = [patched, gray, missing[0], missing[1], missing[2]];
             }
             done.push((i, scores));
         }
@@ -490,21 +502,37 @@ fn experiment(set: &str) -> Result<(), String> {
     .concat();
     done.sort_by_key(|d| d.0);
     println!("{} pictures from {set}, PSNR in dB, 95% intervals over pictures\n", images.len());
-    println!("noise          budget   equal   unequal - equal          unequal - mixed          equal - flat");
-    let row = |label: &str, budget: &str, scores: &[[f64; 4]]| {
-        let gain = |a: usize, b: usize| interval(&scores.iter().map(|s| s[a] - s[b]).collect::<Vec<_>>());
+    println!("noise          budget   equal   unequal - equal          unequal - mixed          equal - flat          unequal - equal, gray holes");
+    let row = |label: &str, budget: &str, scores: &[Scores]| {
+        let gain = |a: usize, b: usize, fill: usize| interval(&scores.iter().map(|s| s[a][fill] - s[b][fill]).collect::<Vec<_>>());
         let show = |[mean, low, high]: [f64; 3]| format!("{mean:+.2} [{low:+.2}, {high:+.2}]");
-        let (equal, mixed, flat) = (gain(2, 0), gain(2, 1), gain(0, 3));
-        let level = interval(&scores.iter().map(|s| s[0]).collect::<Vec<_>>())[0];
+        let (equal, mixed, flat) = (gain(2, 0, 0), gain(2, 1, 0), gain(0, 3, 0));
+        let level = interval(&scores.iter().map(|s| s[0][0]).collect::<Vec<_>>())[0];
         let win = equal[1] > 0.1 && mixed[1] > 0.1;
-        println!("{label:<14} {budget:>6} {level:>7.2}   {:<24} {:<24} {:<22} {}", show(equal), show(mixed), show(flat), if win { "win" } else { "" });
+        println!("{label:<14} {budget:>6} {level:>7.2}   {:<24} {:<24} {:<22} {:<22} {}", show(equal), show(mixed), show(flat), show(gain(2, 0, 1)), if win { "win" } else { "" });
         u32::from(win)
     };
-    let scores: Vec<[f64; 4]> = done.into_iter().map(|d| d.1).collect();
+    let scores: Vec<Scores> = done.into_iter().map(|d| d.1).collect();
     let wins: u32 = points.iter().zip(scores.chunks(images.len())).map(|((name, _, budget), scores)| row(name, &budget.to_string(), scores)).sum();
     let share = f64::from(u32::try_from(points.len()).unwrap_or(1));
-    let average = |i: usize| [0, 1, 2, 3].map(|plan| scores.iter().skip(i).step_by(images.len()).map(|s| s[plan]).sum::<f64>() / share);
-    row("average", "", &(0..images.len()).map(average).collect::<Vec<_>>());
+    let average = |i: usize| {
+        let mut sum = [[0.0; 5]; 4];
+        for scores in scores.iter().skip(i).step_by(images.len()) {
+            sum.iter_mut().flatten().zip(scores.iter().flatten()).for_each(|(sum, new)| *sum += new / share);
+        }
+        sum
+    };
+    let by_picture: Vec<Scores> = (0..images.len()).map(average).collect();
+    row("average", "", &by_picture);
+    println!("\npicture   equal, then the gain of unequal over equal and over mixed (averages over all points)");
+    for (i, [equal, mixed, unequal, _]) in by_picture.iter().enumerate() {
+        println!("{:>7} {:>7.2} {:>+7.3} {:>+7.3}", i + 1, equal[0], unequal[0] - equal[0], unequal[0] - mixed[0]);
+    }
+    println!("\ntiles arriving without their base, middle and fine layer (unsent layers count)");
+    for ((name, _, budget), scores) in points.iter().zip(scores.chunks(images.len())) {
+        let share = |plan: usize| [2, 3, 4].map(|i| format!("{:>5.1}%", 100.0 * interval(&scores.iter().map(|s| s[plan][i]).collect::<Vec<_>>())[0])).join(" ");
+        println!("{name:<14} {budget:>6}   equal {}   unequal {}", share(0), share(2));
+    }
     println!("\nunequal protection wins {wins} of {} points", points.len());
     Ok(())
 }
