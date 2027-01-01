@@ -1,7 +1,7 @@
 #![expect(clippy::suboptimal_flops, reason = "checks and baselines read better as plain formulas")]
 
 use haar_modem::choose::{self, Air, Protection, Study};
-use haar_modem::codec::{Counts, Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, TRAINED, Tables};
+use haar_modem::codec::{Counts, Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, TILE, TRAINED, Tables};
 use haar_modem::coding::{Decoder, LANES, Rate, Stream, crc16, encode, soften};
 use haar_modem::fetch::{self, Batch, Error, Failure, Item, Job, Outcome};
 use haar_modem::flate::{adler32, crc32, crc32_portable, inflate};
@@ -29,11 +29,12 @@ const WORKERS: usize = 4;
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data");
 
-const SETS: [(&str, &str, &str); 4] = [
+const SETS: [(&str, &str, &str); 5] = [
     ("synthetic", "always available, made here", "ours"),
     ("sipi", "quick check", "research use; many copyrights unknown (sipi.usc.edu/database)"),
     ("rawzor", "tuning only", "redistribution allowed, no selling, mark changes (imagecompression.info)"),
     ("kodak", "final test only", "site author's understanding: unrestricted usage (r0k.us/graphics/kodak)"),
+    ("clic", "final test of round three only", "not verified by its makers, so for local tests only (archive.compression.cc/datasets)"),
 ];
 
 macro_rules! kodak {
@@ -60,7 +61,7 @@ macro_rules! sipi {
     };
 }
 
-const MANIFEST: [Item; 31] = [
+const MANIFEST: [Item; 32] = [
     sipi!("5.1.09", 65_670, "64210a233aeaf4c8d76232daa2b8e9dabd251c89e00771b5b316b60e4844d2e4"),
     sipi!("5.1.10", 65_670, "046ade1c2ee9a92117a0373b54db79d27e2fdc724649c7c15ae3fdb95fca0522"),
     sipi!("5.1.11", 65_670, "475b9329d3def5f97c2e73c82d2d532accbcdd50de2999e72e47cfcdeb6a7c13"),
@@ -73,6 +74,13 @@ const MANIFEST: [Item; 31] = [
         url: "https://imagecompression.info/test_images/gray8bit.zip",
         bytes: 108_535_767,
         sha256: "711b32ea52af41a1f07c8d6d877fbc1a13c155e49e0394e2c148b147c3d5e102",
+    },
+    Item {
+        set: "clic",
+        name: "professional-valid-2020.zip",
+        url: "https://data.vision.ee.ethz.ch/cvl/clic/professional_valid_2020.zip",
+        bytes: 134_834_429,
+        sha256: "00be38092ade2ab5163b65f7f6523d46c7bca147007f559adbb02c0afc236b7d",
     },
     kodak!("01", 736_501, "a56e27cbf5f843c048b6af1d6e090760e9c92fadba88b7dee0205918a37523bd"),
     kodak!("02", 617_995, "4f4b74a79237e311d72cad958237b5f7088d8bce1c82305ebefe1a70e3022dfd"),
@@ -100,10 +108,11 @@ const MANIFEST: [Item; 31] = [
     kodak!("24", 706_397, "1071c68372cc5a01435c2c225a5cf7d4bb803846ec08bb6b3d6721b156d7cb96"),
 ];
 
-const PIXELS: [(&str, &str); 3] = [
+const PIXELS: [(&str, &str); 4] = [
     ("sipi", "ebc18e4e74fe095da83e6607933e6c5123bfca2caf313eaebd98ba24704990ae"),
     ("rawzor", "e6b82de7a6910777706a4fc76d2dc9a57856b259c93c2eaf676259f877d42b68"),
     ("kodak", "262984948f420bd75b62ac7d0aff59982e621fb77abd8e58ee9986d97dd3c619"),
+    ("clic", "e13a5b1455ffb65a3b424131de02d508de7ffd46847eaa77492fe9b08f64496e"),
 ];
 
 const CODEC: [(&str, &str); 2] = [
@@ -115,13 +124,13 @@ const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/out.png");
 
 const USAGE: &str = "haar-modem <command>
   fetch                 list the picture sets and verify what is on disk (no network)
-  fetch <set>           download and verify sipi, rawzor, kodak or all; 'synthetic' is made here
+  fetch <set>           download and verify sipi, rawzor, kodak, clic or all; 'synthetic' is made here
   send <image>          compress a picture and show what each layer adds
   send <image> <dB>     plan it for that much noise, send it as packets, and as raw pixels to compare
                         ('inf' for no noise)
                         an image is a file or a name such as bridge, 5.1.12 or kodim05
                         the result is saved to data/out.png
-  send <set>            test equal against unequal protection on all of sipi, rawzor or kodak
+  send <set>            test equal against unequal protection on all of sipi, rawzor, kodak or clic
   check                 every bulk check, the error-rate table, then the benchmarks";
 
 fn main() -> ExitCode {
@@ -130,7 +139,7 @@ fn main() -> ExitCode {
     let result = match args[..] {
         ["fetch"] => fetch::validate(&MANIFEST).and_then(|()| status()),
         ["fetch", set] => fetch::validate(&MANIFEST).and_then(|()| fetch_set(set)),
-        ["send", set @ ("sipi" | "rawzor" | "kodak")] => experiment(set),
+        ["send", set @ ("sipi" | "rawzor" | "kodak" | "clic")] => experiment(set),
         ["send", image] => layers(image),
         ["send", image, db] => send(image, db),
         ["check"] => check(),
@@ -146,7 +155,7 @@ fn main() -> ExitCode {
 }
 
 fn items(set: &str) -> impl Iterator<Item = &'static Item> {
-    static ROWS: [Item; 31] = MANIFEST;
+    static ROWS: [Item; 32] = MANIFEST;
     ROWS.iter().filter(move |i| set == "all" || i.set == set)
 }
 
@@ -266,8 +275,9 @@ fn unpack<'a>(files: &'a [(&'a str, Vec<u8>)]) -> Option<Vec<(&'a str, Packed<'a
     let mut list = Vec::new();
     for (name, bytes) in files {
         if bytes.starts_with(b"PK") {
-            let images = members(bytes)?.into_iter().filter(|m| m.name != "readme.txt");
-            list.extend(images.map(|m| (stem(m.name), Packed::Member(m))));
+            let picture = |m: &Member<'_>| !m.name.starts_with("__MACOSX") && [".png", ".pgm"].iter().any(|end| m.name.ends_with(end));
+            let name = |path: &'a str| stem(path.rsplit_once('/').map_or(path, |(_, name)| name));
+            list.extend(members(bytes)?.into_iter().filter(picture).map(|m| (name(m.name), Packed::Member(m))));
         } else {
             list.push((*name, Packed::File(bytes)));
         }
@@ -321,7 +331,7 @@ fn find_image(name: &str) -> Result<Image, String> {
         let bytes = fs::read(name).map_err(|e| format!("{name}: {e}"))?;
         return Image::open(&bytes).ok_or_else(|| format!("{name}: not a PGM, gray TIFF or RGB PNG this program reads"));
     }
-    for set in ["sipi", "kodak", "rawzor"] {
+    for set in ["sipi", "kodak", "rawzor", "clic"] {
         let files = read_set(set);
         let list = unpack(&files).ok_or("damaged ZIP file")?;
         if let Some((_, packed)) = list.iter().find(|(n, _)| *n == name) {
@@ -421,8 +431,8 @@ fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, Range<u32>)) -> O
     let mut hiss = vec![0.0; clean.len()];
     let (mut total, count) = ([0.0; 5], f64::from(seeds.end - seeds.start));
     for seed in seeds {
-        let (mut line, mut fades) = (clean.clone(), Rng::new(91, seed.into()));
-        Noise::new(90, seed.into()).fill(&mut hiss);
+        let (mut line, mut fades) = (clean.clone(), Rng::new(101, seed.into()));
+        Noise::new(100, seed.into()).fill(&mut hiss);
         for (at, header) in &sent.frames {
             let part = 2 * at..2 * (at + header.symbols());
             let db = match air {
@@ -455,6 +465,12 @@ fn interval(gains: &[f64]) -> [f64; 3] {
     [gains.iter().sum::<f64>() / n, means[250], means[9_749]]
 }
 
+/// Shrinks a picture by the smallest whole number that leaves few enough tiles for a header to number.
+fn numbered(image: &Image) -> Option<Image> {
+    let tiles = |by: usize| (image.width() / by).div_ceil(TILE) * (image.height() / by).div_ceil(TILE);
+    image.shrink((1..=image.width()).find(|&by| tiles(by) <= packet::MOST)?)
+}
+
 /// What `deliver` measures, with PSNR for errors, for each way to protect a picture.
 type Scores = [[f64; 5]; 4];
 
@@ -463,6 +479,7 @@ fn experiment(set: &str) -> Result<(), String> {
     const PLANS: [Protection; 4] = [Protection::Equal, Protection::Mixed, Protection::Unequal, Protection::Flat];
     const UNSURE: [f64; 10] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
     let images = if set == "rawzor" { tuning_pictures()? } else { decode_all(&unpack(&read_set(set)).ok_or("damaged file")?, threads())? };
+    let images: Vec<Image> = images.iter().map(numbered).collect::<Option<_>>().ok_or("bad image")?;
     if images.is_empty() {
         return Err(format!("run: fetch {set}"));
     }
