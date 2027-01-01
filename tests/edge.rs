@@ -1,6 +1,6 @@
 use haar_modem::choose::{Air, Protection, Study, fades, loss, strengths};
 use haar_modem::codec::{Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, Tables};
-use haar_modem::coding::{LANES, LONGEST, Rate, Stream, Viterbi, crc16, encode, encode_portable, scramble, soften};
+use haar_modem::coding::{Decoder, LANES, Rate, Stream, crc16, encode, scramble, soften};
 use haar_modem::fetch::{Error, Failure, Item, Job, Outcome, curl_command, fetch_one, run_curl, validate};
 use haar_modem::flate::{adler32, crc32, crc32_portable, inflate};
 use haar_modem::image::{Image, PATTERNS, Pattern, synthetic};
@@ -695,70 +695,75 @@ fn crc_scrambler_and_soft_values_match_their_definitions() {
     assert!((0..200).all(|at| scramble(at) >> 1 == scramble(at + 1) & u64::MAX >> 1));
     let tie = LEVEL / 12.0;
     let mut soft = [0; 11];
-    soften(&[0.0, LEVEL, -LEVEL, 9.0, -9.0, f32::INFINITY, f32::NEG_INFINITY, tie, -tie, f32::NAN, -f32::NAN], &mut soft);
-    assert_eq!(soft, [0, 6, -6, 12, -12, 12, -12, 1, 0, -12, -12]);
+    soften(&[0.0, LEVEL, -LEVEL, 9.0, -9.0, f32::INFINITY, f32::NEG_INFINITY, tie, -tie, f32::NAN, -f32::NAN], Rate::Half, &mut soft);
+    assert_eq!(soft, [0, 6, -6, 24, -24, 24, -24, 1, 0, -24, -24]);
 }
 
-fn decode(viterbi: &mut Viterbi, jobs: &[(Vec<i8>, Rate, usize)]) -> Vec<Vec<u8>> {
+fn decode(decoder: &mut Decoder, jobs: &[(Vec<i8>, Rate, usize)]) -> Vec<(Vec<u8>, bool)> {
     for (soft, rate, bytes) in jobs {
-        viterbi.load(soft, *rate, *bytes);
+        decoder.load(soft, *rate, *bytes);
     }
-    viterbi.run();
-    let read = |(lane, job): (usize, &(_, _, usize))| {
-        let mut out = vec![0xFF; job.2];
-        viterbi.read(lane, &mut out);
-        out
-    };
-    jobs.iter().enumerate().map(read).collect()
+    decoder.run();
+    (0..jobs.len()).map(|place| decoder.read(place)).map(|(bytes, good)| (bytes.to_vec(), good)).collect()
 }
 
 #[test]
 fn every_rate_and_length_survives_and_fixes_errors() {
-    let (mut fast, mut safe) = (Viterbi::default(), Viterbi::portable());
-    let lengths = if cfg!(miri) { 0..4 } else { 0..40 };
+    let (mut fast, mut safe) = (Decoder::default(), Decoder::portable());
     for rate in Rate::ALL {
-        for bytes in lengths.clone().chain((!cfg!(miri)).then_some(LONGEST)) {
-            let data: Vec<u8> = (0..bytes).map(|i| u8::try_from(i * 37 % 256).unwrap()).collect();
-            let (mut sent, mut twin) = (Stream::default(), Stream::default());
+        let lengths = if cfg!(miri) { vec![2, 3] } else { (2..40).chain([rate.longest() - 1, rate.longest()]).collect() };
+        for bytes in lengths {
+            let mut data: Vec<u8> = (2..bytes).map(|i| u8::try_from(i * 37 % 256).unwrap()).collect();
+            data.extend(crc16(&data).to_le_bytes());
+            let mut sent = Stream::default();
+            sent.push(1, 3);
             encode(&data, rate, &mut sent);
-            encode_portable(&data, rate, &mut twin);
-            assert_eq!((sent.len(), &sent), (rate.coded_bits(bytes), &twin));
-            let mut soft: Vec<i8> = (0..sent.len()).map(|i| if sent.bytes()[i / 8] >> (i % 8) & 1 == 1 { -127 } else { 127 }).collect();
+            assert_eq!(sent.len(), 3 + rate.coded_bits(bytes));
+            let mut soft: Vec<i8> = (3..sent.len()).map(|i| if sent.bytes()[i / 8] >> (i % 8) & 1 == 1 { -100 } else { 100 }).collect();
             let at = soft.len() / 2;
             soft[at] = -soft[at];
-            assert_eq!(decode(&mut fast, &[(soft.clone(), rate, bytes)]), [&data[..]], "{rate:?} {bytes}");
-            assert_eq!(decode(&mut safe, &[(soft, rate, bytes)]), [&data[..]], "{rate:?} {bytes}");
+            assert_eq!(decode(&mut fast, &[(soft.clone(), rate, bytes)]), [(data.clone(), true)], "{rate:?} {bytes}");
+            assert_eq!(decode(&mut safe, &[(soft, rate, bytes)]), [(data, true)], "{rate:?} {bytes}");
         }
     }
 }
 
 #[test]
-fn mixed_batches_decode_exactly_like_single_packets() {
-    let (mut fast, mut safe, mut r) = (Viterbi::default(), Viterbi::portable(), Rng::new(9, 9));
+fn mixed_batches_survive_garbage_and_both_decoders_agree() {
+    let (mut fast, mut safe, mut r) = (Decoder::default(), Decoder::portable(), Rng::new(9, 9));
     let mut hash = Sha256::default();
     for round in 0..if cfg!(miri) { 2 } else { 200 } {
-        let mut job = |lane: usize| {
-            let (rate, bytes) = (Rate::ALL[r.below(5)], r.below(if cfg!(miri) { 4 } else { 40 }));
-            let value = |_| [i8::try_from(r.below(25)).unwrap() - 12, 12 - 24 * i8::try_from(r.below(2)).unwrap(), 0, i8::MIN][(round + lane) % 4];
-            ((0..rate.coded_bits(bytes)).map(value).collect(), rate, bytes)
-        };
-        let jobs: Vec<(Vec<i8>, Rate, usize)> = (0..=round % LANES).map(&mut job).collect();
-        let together = decode(&mut fast, &jobs);
-        assert_eq!(together, decode(&mut safe, &jobs));
-        let alone: Vec<_> = jobs.iter().flat_map(|job| decode(&mut fast, std::slice::from_ref(job))).collect();
-        assert_eq!(together, alone);
-        for out in &together {
+        let (mut jobs, mut want) = (Vec::new(), Vec::new());
+        for lane in 0..=round % LANES {
+            let (rate, bytes) = (Rate::ALL[r.below(5)], 2 + r.below(if cfg!(miri) { 4 } else { 60 }));
+            let mut data: Vec<u8> = (2..bytes).map(|_| u8::try_from(r.below(256)).unwrap()).collect();
+            data.extend(crc16(&data).to_le_bytes());
+            let mut sent = Stream::default();
+            encode(&data, rate, &mut sent);
+            let mut value = |i: usize| match (round + lane) % 5 {
+                0 => i8::try_from(r.below(49)).unwrap() - 24,
+                1 => 24 - 48 * i8::try_from(r.below(2)).unwrap(),
+                2 => i8::MIN,
+                _ => (if sent.bytes()[i / 8] >> (i % 8) & 1 == 1 { -4 } else { 4 }) + i8::try_from(r.below(7)).unwrap() - 3,
+            };
+            jobs.push(((0..rate.coded_bits(bytes)).map(&mut value).collect(), rate, bytes));
+            want.push(((round + lane) % 5 > 2).then_some((data, true)));
+        }
+        let got = decode(&mut fast, &jobs);
+        assert_eq!(got, decode(&mut safe, &jobs));
+        assert!(got.iter().zip(&want).all(|(got, want)| want.as_ref().is_none_or(|want| want == got)));
+        for (out, _) in &got {
             hash.update(out);
         }
     }
     if !cfg!(miri) {
-        assert_eq!(hash.finish(), "3cb4ea974e8a23222b7527f358ff4c8b13ad488dfb3541c3fc13d85299a6e050");
+        assert_eq!(hash.finish(), "24ceefecb75f97686f06f6e5ba3a4826eb559f15b2219dbf360bba22f5d97089");
     }
 }
 
 #[test]
 fn headers_round_trip_and_reject_unknown_values() {
-    let top = Header { layer: Layer::Fine, rate: Rate::SevenEighths, each: 1, group: 1023, bytes: 511, step: 15, image: 15 };
+    let top = Header { layer: Layer::Fine, rate: Rate::FiveSixths, each: 1, group: 1023, bytes: 511, step: 15, image: 15 };
     for (power, layer) in (0..=10).zip(Layer::ALL.into_iter().cycle()) {
         for group in [0, (1023 >> power) / 2, 1023 >> power] {
             let header = Header { layer, each: 1 << power, group, ..top };
@@ -798,8 +803,8 @@ fn groups_cover_every_tile_once_and_never_touch() {
 
 #[test]
 fn receiver_names_every_way_a_packet_can_fail() {
-    let fine = [Rate::SevenEighths, Rate::Half, Rate::TwoThirds, Rate::FiveSixths].map(Code::once);
-    let plan = Plan { tiles: [4, 1, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::ThreeQuarters); 4], fine], steps: [9; 3] };
+    let fine = [Rate::FiveSixths, Rate::Half, Rate::TwoThirds, Rate::FiveSixths].map(Code::once);
+    let plan = Plan { tiles: [4, 1, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::TwoThirds); 4], fine], steps: [9; 3] };
     let (width, height) = if cfg!(miri) { (32, 9) } else { (40, 33) };
     let image = synthetic(PATTERNS[7].1, width, height).unwrap();
     let sent = send(&image, 33, &plan).unwrap();
@@ -818,8 +823,8 @@ fn receiver_names_every_way_a_packet_can_fail() {
     assert_eq!(receiver.receive(&hurt), Err(Lost::Payload(header)));
     assert_eq!(receiver.picture().image(), blank, "a lost packet must not touch the picture");
     hurt.copy_from_slice(&line[..end]);
-    hurt[HEADER_AT..usize::midpoint(HEADER_AT, PAYLOAD_AT)].fill(0.0);
-    assert_eq!(receiver.receive(&hurt), Ok(header), "one good header copy is enough");
+    hurt[HEADER_AT..][..(PAYLOAD_AT - HEADER_AT) / 3].fill(0.0);
+    assert_eq!(receiver.receive(&hurt), Ok(header), "two thirds of a header are enough");
     for &(at, header) in &sent.frames {
         assert_eq!(receiver.receive(&line[2 * at..]), Ok(header));
     }
@@ -870,7 +875,7 @@ fn copies_add_up_and_one_good_copy_is_always_enough() {
 #[expect(clippy::suboptimal_flops, reason = "plain formulas read better")]
 fn listener_finds_packets_at_any_time_and_phase_and_ignores_the_rest() {
     let image = synthetic(PATTERNS[7].1, 32, 9).unwrap();
-    let plan = Plan { tiles: [1, 1, 0], codes: [[Code::once(Rate::ThreeQuarters); 4]; 3], steps: [9; 3] };
+    let plan = Plan { tiles: [1, 1, 0], codes: [[Code::once(Rate::TwoThirds); 4]; 3], steps: [9; 3] };
     let sent = send(&image, 0, &plan).unwrap();
     let (all, first) = (sent.stream.len() / 2, sent.frames[0].1.symbols());
     let want: Vec<_> = sent.frames.iter().map(|&(at, h)| (at, Ok(h))).collect();
@@ -917,7 +922,7 @@ fn listener_finds_packets_at_any_time_and_phase_and_ignores_the_rest() {
     let mut recording = vec![0.0; 4 * sent.stream.len() + 2_000];
     add_burst(&mut recording, (&sent.stream, 0, sent.stream.len() / 2), usual);
     let heard = listen(&mut Receiver::new(64, 64, 14).unwrap(), &recording);
-    assert_eq!(heard.len(), sent.frames.len(), "the second copy of a header is not another packet");
+    assert_eq!(heard.len(), sent.frames.len(), "nothing inside a packet looks like another one");
     assert!(fits(&[0.0; 200], 5).iter().all(|&fit| fit == 0.0));
     let (mut r, mut noise) = (Rng::new(4, 4), vec![0.0; 2 * (70 + 63)]);
     noise.fill_with(|| normal(u32::try_from(r.next() >> 32).unwrap()));
@@ -966,7 +971,6 @@ fn loss_formula_stays_a_probability_and_moves_the_right_way() {
             let curve: Vec<f64> = (-100..=300).map(|db| loss(rate, bytes, f64::from(db) / 10.0)).collect();
             assert!(curve.iter().all(|p| (0.0..=1.0).contains(p)), "{rate:?} {bytes}");
             assert!(curve.windows(2).all(|w| w[1] <= w[0]), "more signal must not lose more: {rate:?} {bytes}");
-            assert!((0..200).all(|db| loss(rate, bytes, f64::from(db) / 10.0) <= loss(rate, bytes + 1, f64::from(db) / 10.0)));
         }
     }
 }

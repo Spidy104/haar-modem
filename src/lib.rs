@@ -2709,65 +2709,134 @@ pub mod codec {
     }
 }
 pub mod coding {
-    #![expect(clippy::cast_possible_truncation, reason = "bits and small counts are cut out of wider words on purpose")]
+    #![expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "bits and small counts are cut out of wider words on purpose")]
     #![expect(clippy::inline_always, reason = "must inline into the target_feature copy")]
+    #![expect(clippy::suboptimal_flops, reason = "codes must come out the same on every machine, with or without FMA")]
     use crate::modem::LEVEL;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{
-        __m512i, _mm512_add_epi8, _mm512_loadu_si512, _mm512_maddubs_epi16, _mm512_mask_blend_epi8, _mm512_mask_sub_epi8,
-        _mm512_maskz_expand_epi8, _mm512_max_epi8, _mm512_min_epi8, _mm512_movepi8_mask, _mm512_permutexvar_epi8, _mm512_set1_epi8,
-        _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_storeu_si512, _mm512_sub_epi8, _pext_u64,
-    };
+    use std::sync::OnceLock;
 
-    const TAPS: [u32; 2] = [0o171, 0o133];
-    pub const TAIL: usize = 6;
-    pub const LOUDEST: i8 = 12;
+    pub const LOUDEST: i8 = 24;
+    /// The most bytes in a codeword, and the most bits one may send.
     pub const LONGEST: usize = 513;
+    pub const SIZE: usize = 1 << 13;
     pub const LANES: usize = 8;
+    const LEVELS: usize = SIZE.ilog2() as usize + 1;
+    /// The mean soft value of an output that is known in advance.
+    const CERTAIN: f64 = 3000.0;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Rate {
+        TwoNinths,
+        ThreeEighths,
         Half,
         TwoThirds,
-        ThreeQuarters,
         FiveSixths,
-        SevenEighths,
     }
 
     impl Rate {
-        pub const ALL: [Self; 5] = [Self::Half, Self::TwoThirds, Self::ThreeQuarters, Self::FiveSixths, Self::SevenEighths];
+        pub const ALL: [Self; 5] = [Self::TwoNinths, Self::ThreeEighths, Self::Half, Self::TwoThirds, Self::FiveSixths];
 
-        const fn kept(self) -> (usize, [u32; 2]) {
-            match self {
-                Self::Half => (1, [1, 1]),
-                Self::TwoThirds => (2, [0b01, 0b11]),
-                Self::ThreeQuarters => (3, [0b101, 0b011]),
-                Self::FiveSixths => (5, [0b1_0101, 0b0_1011]),
-                Self::SevenEighths => (7, [0b101_0001, 0b010_1111]),
-            }
-        }
-
+        /// Always even, so packets fill whole symbols.
         #[must_use]
         pub const fn coded_bits(self, bytes: usize) -> usize {
-            let (steps, (period, [a, b])) = (8 * bytes + TAIL, self.kept());
-            let rest = (1 << (steps % period)) - 1;
-            steps / period * (a.count_ones() + b.count_ones()) as usize + ((a & rest).count_ones() + (b & rest).count_ones()) as usize
+            let (up, down) = [(9, 2), (8, 3), (2, 1), (3, 2), (6, 5)][self as usize];
+            2 * (4 * bytes * up).div_ceil(down)
         }
 
-        /// For each block of 32 steps, which of its 64 outputs are sent. The pattern repeats after `period` blocks.
-        fn masks(self) -> impl Iterator<Item = u64> {
-            const MASKS: [[u64; 7]; 5] = {
-                let (mut out, mut i) = ([[0; 7]; 5], 0);
-                while i < 5 * 7 * 32 {
-                    let (rate, t) = (i / 224, i % 224);
-                    let (period, [a, b]) = Rate::ALL[rate].kept();
-                    let sent = a >> (t % period) & 1 | (b >> (t % period) & 1) << 1;
-                    out[rate][t / 32] |= (sent as u64) << (2 * (t % 32));
-                    i += 1;
-                }
-                out
-            };
-            MASKS[self as usize][..self.kept().0].iter().copied().cycle()
+        /// The most bytes one codeword can carry.
+        #[must_use]
+        pub const fn longest(self) -> usize {
+            let mut bytes = LONGEST;
+            while self.coded_bits(bytes) > SIZE {
+                bytes -= 1;
+            }
+            bytes
+        }
+
+        fn code(self, bytes: usize) -> &'static Code {
+            static CODES: [[OnceLock<Code>; LONGEST + 1]; 5] = [const { [const { OnceLock::new() }; LONGEST + 1] }; 5];
+            CODES[self as usize][bytes].get_or_init(|| Code::new(self, bytes))
+        }
+    }
+
+    /// Which inputs of the polar transform carry data, and which outputs are sent.
+    #[derive(Debug)]
+    struct Code {
+        size: usize,
+        /// Outputs before this one are never sent. Outputs after the last one sent are always 0.
+        skip: usize,
+        data: Vec<u16>,
+    }
+
+    /// `1 / n`.
+    const SHARES: [f64; 14] = {
+        let (mut out, mut i) = ([0.0; 14], 1);
+        while i < 14 {
+            out[i] = 1.0 / i as u32 as f64;
+            i += 1;
+        }
+        out
+    };
+
+    /// Plain arithmetic instead of the system's `exp` and `ln`, so that every machine builds the same codes.
+    fn exp(x: f64) -> f64 {
+        /// Adding this leaves no room for a fraction.
+        const ROUND: f64 = 6_755_399_441_055_744.0;
+        let whole = x * core::f64::consts::LOG2_E + ROUND - ROUND;
+        let rest = x - whole * core::f64::consts::LN_2;
+        let series = SHARES[1..10].iter().rev().fold(1.0, |sum, share| 1.0 + sum * rest * share);
+        series * f64::from_bits(((1023.0 + whole).max(0.0) as u64) << 52)
+    }
+
+    fn ln(x: f64) -> f64 {
+        /// The bits of a number near the square root of a half, so that `part` lies around 1.
+        const LOW: u64 = 0x3FE6_A09E_0000_0000;
+        let whole = (x.to_bits().wrapping_sub(LOW).cast_signed() >> 52) as i32;
+        let part = f64::from_bits(x.to_bits().wrapping_sub((i64::from(whole) << 52).cast_unsigned()));
+        let s = (part - 1.0) / (part + 1.0);
+        let series = SHARES[1..14].iter().step_by(2).rev().fold(0.0, |sum, share| sum * (s * s) + share);
+        f64::from(whole) * core::f64::consts::LN_2 + 2.0 * s * series
+    }
+
+    /// How reliable each input is, as the mean of its soft value, when the outputs have the means in `means`.
+    /// Gaussian approximation (Trifonov 2012) with the one-piece formula of Chung et al. 2001.
+    fn reliability(means: &[f64], out: &mut Vec<f64>) {
+        if let [mean] = means {
+            out.push(*mean);
+            return;
+        }
+        let (a, b) = means.split_at(means.len() / 2);
+        let chance = |mean: f64| if mean < 1e-9 { 1.0 } else { exp((0.0218 - 0.4527 * exp(0.86 * ln(mean))).min(0.0)) };
+        let (mut last, mut same) = ((-1.0, -1.0), 0.0);
+        let worse: Vec<f64> = a.iter().zip(b).map(|(&a, &b)| {
+            if (a, b) != last {
+                let (p, q) = (chance(a), chance(b));
+                // Compared before rounding can blur it: a position that hears nothing must never carry data.
+                let deaf = p.max(q) >= 1.0;
+                (last, same) = ((a, b), if deaf { 0.0 } else { exp(ln((0.0218 - ln(p + q - p * q)) / 0.4527) / 0.86) });
+            }
+            same
+        }).collect();
+        reliability(&worse, out);
+        let better: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a + b).min(CERTAIN)).collect();
+        reliability(&better, out);
+    }
+
+    impl Code {
+        fn new(rate: Rate, bytes: usize) -> Self {
+            /// Signal to noise power that each rate is built for: about where packets start to get through.
+            const AIMS: [f64; 5] = [0.56, 0.93, 1.32, 2.09, 3.31];
+            let sent = rate.coded_bits(bytes);
+            let size = sent.next_power_of_two();
+            let skip = if (rate as usize) < 2 { size - sent } else { 0 };
+            let mean = |i: usize| if i < skip { 0.0 } else if i < skip + sent { 2.0 * AIMS[rate as usize] } else { CERTAIN };
+            let mut reliable = Vec::with_capacity(size);
+            reliability(&(0..size).map(mean).collect::<Vec<_>>(), &mut reliable);
+            let mut data: Vec<u16> = (0..(skip + sent) as u16).collect();
+            data.sort_by(|&a, &b| reliable[usize::from(b)].total_cmp(&reliable[usize::from(a)]).then(b.cmp(&a)));
+            data.truncate(8 * bytes);
+            data.sort_unstable();
+            Self { size, skip, data }
         }
     }
 
@@ -2849,327 +2918,639 @@ pub mod coding {
         }
     }
 
-    const fn spread(bits: u64) -> u64 {
-        let bits = (bits | bits << 16) & 0x0000_FFFF_0000_FFFF;
-        let bits = (bits | bits << 8) & 0x00FF_00FF_00FF_00FF;
-        let bits = (bits | bits << 4) & 0x0F0F_0F0F_0F0F_0F0F;
-        let bits = (bits | bits << 2) & 0x3333_3333_3333_3333;
-        (bits | bits << 1) & 0x5555_5555_5555_5555
-    }
-
-    fn gather(bits: u64, mut mask: u64) -> u64 {
-        let (mut out, mut at) = (0, 0);
-        while mask != 0 {
-            let (skip, run) = (mask.trailing_zeros(), (mask >> mask.trailing_zeros()).trailing_ones());
-            out |= (bits >> skip & u64::MAX >> (64 - run)) << at;
-            at += run;
-            mask &= u64::MAX.checked_shl(skip + run).unwrap_or(0);
-        }
-        out
-    }
-
-    #[inline(always)]
-    fn encode_with(data: &[u8], rate: Rate, out: &mut Stream, gather: impl Fn(u64, u64) -> u64) {
-        let (steps, mut at, mut old) = (8 * data.len() + TAIL, 0, 0);
-        out.bytes.reserve(rate.coded_bits(data.len()) / 8 + 17);
-        for (block, mask) in (0..steps.div_ceil(32)).zip(rate.masks()) {
-            let mut word = [0; 4];
-            word.iter_mut().zip(data.iter().skip(4 * block)).for_each(|(to, from)| *to = *from);
-            let all = u64::from(u32::from_le_bytes(word)) << 6 | old;
-            old = all >> 32;
-            let first = (all ^ all >> 3 ^ all >> 4 ^ all >> 5 ^ all >> 6) & 0xFFFF_FFFF;
-            let second = (all ^ all >> 1 ^ all >> 3 ^ all >> 4 ^ all >> 6) & 0xFFFF_FFFF;
-            let mask = mask & u64::MAX >> (64 - 2 * (steps - 32 * block).min(32));
-            let count = mask.count_ones() as usize;
-            out.push(gather(spread(first) | spread(second) << 1, mask) ^ scramble(at), count);
-            at += count;
+    /// The polar transform, which is its own inverse, on 64 codewords at once: bit `k` of every word is codeword `k`.
+    fn transform(words: &mut [u64]) {
+        let mut half = 1;
+        while half < words.len() {
+            for pair in words.chunks_exact_mut(2 * half) {
+                let (a, b) = pair.split_at_mut(half);
+                a.iter_mut().zip(b).for_each(|(a, b)| *a ^= *b);
+            }
+            half *= 2;
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "bmi2,popcnt")]
-    fn encode_fast(data: &[u8], rate: Rate, out: &mut Stream) {
-        encode_with(data, rate, out, |bits, mask| _pext_u64(bits, mask));
-    }
-
-    pub fn encode_portable(data: &[u8], rate: Rate, out: &mut Stream) {
-        encode_with(data, rate, out, gather);
-    }
-
+    /// Appends the polar codeword of `data`, scrambled.
+    ///
     /// # Panics
-    /// If `data` is longer than `LONGEST` bytes.
+    /// If `data` is empty or longer than `rate.longest()` bytes.
     pub fn encode(data: &[u8], rate: Rate, out: &mut Stream) {
-        assert!(data.len() <= LONGEST);
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("popcnt") {
-            // SAFETY: both features were just detected.
-            return unsafe { encode_fast(data, rate, out) };
+        const PARTS: [u64; 6] = [
+            0x5555_5555_5555_5555, 0x3333_3333_3333_3333, 0x0F0F_0F0F_0F0F_0F0F, 0x00FF_00FF_00FF_00FF, 0x0000_FFFF_0000_FFFF, 0xFFFF_FFFF,
+        ];
+        assert!(!data.is_empty() && data.len() <= rate.longest());
+        let (code, sent) = (rate.code(data.len()), rate.coded_bits(data.len()));
+        let mut words = [0u64; SIZE / 64 + 1];
+        for (i, &at) in code.data.iter().enumerate() {
+            words[usize::from(at / 64)] |= u64::from(data[i / 8] >> (i % 8) & 1) << (at % 64);
         }
-        encode_portable(data, rate, out);
+        for word in &mut words[..code.size.div_ceil(64)] {
+            for (i, part) in PARTS.iter().enumerate() {
+                *word ^= *word >> (1 << i) & part;
+            }
+        }
+        if code.size > 64 {
+            transform(&mut words[..code.size / 64]);
+        }
+        for at in (0..sent).step_by(64) {
+            let (word, shift) = ((code.skip + at) / 64, (code.skip + at) % 64);
+            let bits = (u128::from(words[word + 1]) << 64 | u128::from(words[word])) >> shift;
+            out.push(bits as u64 ^ scramble(at), 64.min(sent - at));
+        }
     }
 
     #[inline(always)]
-    fn soften_with(received: &[f32], soft: &mut [i8]) {
-        const SCALE: f32 = 6.0 / LEVEL;
+    fn soften_with(received: &[f32], scale: f32, soft: &mut [i8]) {
         let edge = f32::from(LOUDEST);
         for (soft, received) in soft.iter_mut().zip(received) {
-            let up = (received * SCALE).max(-edge).min(edge) + edge + 0.5;
-            // SAFETY: `max` turns NaN into -12, so `up` always lies between 0.5 and 24.5.
-            *soft = unsafe { up.to_int_unchecked::<i32>() } as i8 - LOUDEST;
+            let up = (received * scale).max(-edge).min(edge) + edge + 0.5;
+            // SAFETY: `max` turns NaN into the lower edge, so `up` always lies between 0.5 and twice the edge plus 0.5.
+            *soft = (unsafe { up.to_int_unchecked::<i32>() } - i32::from(LOUDEST)) as i8;
         }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn soften_fast(received: &[f32], soft: &mut [i8]) {
-        soften_with(received, soft);
+    fn soften_fast(received: &[f32], scale: f32, soft: &mut [i8]) {
+        soften_with(received, scale, soft);
     }
 
-    /// Positive means a 0 bit, and a clean value lands on 6.
+    /// Positive means a 0 bit. Low rates add up so many values that they need smaller ones, or the sums hit the limit
+    /// of a byte and strong signals start to fail.
     ///
     /// # Panics
     /// If the slices differ in length.
-    pub fn soften(received: &[f32], soft: &mut [i8]) {
+    pub fn soften(received: &[f32], rate: Rate, soft: &mut [i8]) {
         assert_eq!(received.len(), soft.len());
+        let scale = [2.0, 4.0, 6.0, 6.0, 6.0][rate as usize] / LEVEL;
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 was just detected.
-            return unsafe { soften_fast(received, soft) };
+            return unsafe { soften_fast(received, scale, soft) };
         }
-        soften_with(received, soft);
+        soften_with(received, scale, soft);
     }
 
-    const STEPS: usize = 8 * LONGEST + TAIL;
-    const WORDS: usize = LONGEST.div_ceil(8);
-    /// 4,352 steps: 512 bytes past whole pages, so eight lanes don't fight over the same cache sets.
-    type Lane = [[u16; 32]; 136];
-    type Choices = [u64; LANES];
-    const SILENT: u16 = (LOUDEST as u16) << 5 | LOUDEST as u16;
+    /// One byte for each guess of each packet: packet `k` owns lanes `8k..8k + 8`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(C, align(64))]
+    struct Bytes([i8; 64]);
 
-    /// Bits 0 and 1 are what a step into this state sends, bits 2 and 3 pick a copy for the byte shuffle.
-    static OUTPUTS: [u8; 64] = {
-        let (mut out, mut state) = ([0; 64], 0);
-        while state < 64 {
-            let all = (state as u32) << 1;
-            let sent = (all & TAPS[0]).count_ones() & 1 | ((all & TAPS[1]).count_ones() & 1) << 1;
-            out[state] = (sent | (state as u32 >> 2 & 3) << 2) as u8;
-            state += 1;
-        }
-        out
-    };
+    /// What each guess has cost so far. The cheapest guess of every packet always costs 0.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(C, align(64))]
+    struct Costs([u16; 64]);
 
-    /// The costs of sending 00, 10, 01 and 11, then their two-bit total four times over.
-    static COSTS: [[u32; 2]; 1024] = {
-        const fn cost(value: i32, bit: usize) -> u32 {
-            if (value > 0) == (bit == 1) { value.unsigned_abs() } else { 0 }
-        }
-        let (mut out, mut i) = ([[0; 2]; 1024], 0);
-        while i < 1024 {
-            let (a, b) = ((i as u32 & 31).cast_signed() - 12, (i as u32 >> 5).cast_signed() - 12);
-            let mut pair = 0;
-            while pair < 4 {
-                out[i][0] |= (cost(a, pair & 1) + cost(b, pair >> 1)) << (8 * pair);
-                pair += 1;
-            }
-            out[i][1] = (a.unsigned_abs() + b.unsigned_abs()) * 0x0101_0101;
+    const ZERO: Bytes = Bytes([0; 64]);
+    const STAY: Bytes = {
+        let (mut out, mut i) = ([0; 64], 0);
+        while i < 64 {
+            out[i] = i as i8;
             i += 1;
         }
-        out
+        Bytes(out)
     };
+    /// Costs stop here, so that a cost and a guess number fit in 16 bits.
+    const DEAR: u16 = 4095;
 
-    fn fill(soft: &[i8], rate: Rate, lane: &mut [[u16; 32]]) {
-        let mut soft = soft.iter().enumerate().map(|(i, &v)| {
-            let v = v.clamp(-LOUDEST, LOUDEST);
-            if SCRAMBLE[i / 64] >> (i % 64) & 1 == 1 { -v } else { v }
-        });
-        for (block, mask) in lane.iter_mut().zip(rate.masks()) {
-            for (t, pair) in block.iter_mut().enumerate() {
-                let mut next = |output: usize| if mask >> (2 * t + output) & 1 == 1 { soft.next().unwrap_or(0) } else { 0 };
-                *pair = u16::from((next(0) + LOUDEST).cast_unsigned()) | u16::from((next(1) + LOUDEST).cast_unsigned()) << 5;
+    /// A decoder's work on a block of `1 << log` outputs, whose first input is `at`.
+    #[derive(Clone, Copy, Debug)]
+    enum Task {
+        /// Soft values for the first half, whatever the second half says.
+        First,
+        /// Soft values for the second half, now that the first is known.
+        Second,
+        Merge,
+        /// No packet has data here.
+        Empty,
+        /// At most the last input carries data, so all outputs are equal.
+        Repeat,
+    }
+
+    type Step = (Task, u8, u16);
+
+    /// `before[i]` counts the inputs below `i` that carry data in any packet.
+    fn schedule(before: &[u16], (at, log): (usize, u8), out: &mut Vec<Step>) {
+        let (size, place) = (1 << log, at as u16);
+        let count = before[at + size] - before[at];
+        if count == 0 {
+            out.push((Task::Empty, log, place));
+        } else if log == 0 || count == 1 && before[at + size - 1] == before[at] {
+            out.push((Task::Repeat, log, place));
+        } else {
+            out.push((Task::First, log, place));
+            schedule(before, (at, log - 1), out);
+            out.push((Task::Second, log, place));
+            schedule(before, (at + size / 2, log - 1), out);
+            out.push((Task::Merge, log, place));
+        }
+    }
+
+    /// The steps of the list decoder, for 64 lanes. `Plain` and `Wide` must agree on every bit.
+    trait Lanes {
+        fn first(a: &[Bytes], b: &[Bytes], out: &mut [Bytes]);
+        fn second(both: (&[Bytes], &[Bytes]), from: &Bytes, bits: &[Bytes], out: &mut [Bytes]);
+        fn merge(a: &mut [Bytes], b: &[Bytes], from: &Bytes);
+        fn pick(of: &Bytes, from: &Bytes) -> Bytes;
+        /// What it costs every guess to claim that all outputs are 0, or that all are 1.
+        fn price(soft: &[Bytes]) -> [Costs; 2];
+        fn add(costs: &mut Costs, more: &Costs);
+        /// Keeps the 8 cheapest of 16 guesses in each packet: where each came from, and its new bit. Packets that aren't
+        /// `open` have no data here and only keep zeros.
+        fn fork(costs: &mut Costs, price: &[Costs; 2], open: u64) -> (Bytes, Bytes);
+        fn signs(bits: &[Bytes], out: &mut [u64]);
+    }
+
+    struct Plain;
+
+    impl Lanes for Plain {
+        fn first(a: &[Bytes], b: &[Bytes], out: &mut [Bytes]) {
+            for ((a, b), out) in a.iter().zip(b).zip(out) {
+                for ((&a, &b), out) in a.0.iter().zip(&b.0).zip(&mut out.0) {
+                    let least = a.abs().min(b.abs());
+                    *out = if a ^ b < 0 { -least } else { least };
+                }
+            }
+        }
+
+        fn second((a, b): (&[Bytes], &[Bytes]), from: &Bytes, bits: &[Bytes], out: &mut [Bytes]) {
+            for (((a, b), bits), out) in a.iter().zip(b).zip(bits).zip(out) {
+                let (a, b) = (Self::pick(a, from), Self::pick(b, from));
+                for (i, out) in out.0.iter_mut().enumerate() {
+                    *out = b.0[i].saturating_add((a.0[i] ^ bits.0[i]) - bits.0[i]).max(-127);
+                }
+            }
+        }
+
+        fn merge(a: &mut [Bytes], b: &[Bytes], from: &Bytes) {
+            for (a, b) in a.iter_mut().zip(b) {
+                *a = Self::pick(a, from);
+                a.0.iter_mut().zip(&b.0).for_each(|(a, b)| *a ^= b);
+            }
+        }
+
+        fn pick(of: &Bytes, from: &Bytes) -> Bytes {
+            Bytes(from.0.map(|lane| of.0[usize::from(lane.cast_unsigned() & 63)]))
+        }
+
+        fn price(soft: &[Bytes]) -> [Costs; 2] {
+            let mut out = [Costs([0; 64]); 2];
+            for soft in soft {
+                for (i, &soft) in soft.0.iter().enumerate() {
+                    let claim = usize::from(soft > 0);
+                    out[claim].0[i] = out[claim].0[i].saturating_add(u16::from(soft.unsigned_abs()));
+                }
+            }
+            out
+        }
+
+        fn add(costs: &mut Costs, more: &Costs) {
+            for (costs, more) in costs.0.as_chunks_mut::<8>().0.iter_mut().zip(more.0.as_chunks::<8>().0) {
+                let sums: [u16; 8] = core::array::from_fn(|i| costs[i].saturating_add(more[i]));
+                let least = sums.iter().fold(u16::MAX, |least, &sum| least.min(sum));
+                *costs = sums.map(|sum| (sum - least).min(DEAR));
+            }
+        }
+
+        fn fork(costs: &mut Costs, price: &[Costs; 2], open: u64) -> (Bytes, Bytes) {
+            let (mut from, mut bits) = (STAY, ZERO);
+            for (packet, costs) in costs.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let keys = |bit: usize| {
+                    let mut keys: [u16; 8] = core::array::from_fn(|i| {
+                        let cost = if bit == 0 || open >> (8 * packet) & 1 == 1 { costs[i].saturating_add(price[bit].0[8 * packet + i]) } else { DEAR };
+                        cost.min(DEAR) << 4 | (8 * bit + i) as u16
+                    });
+                    keys.sort_unstable();
+                    keys
+                };
+                let (zeros, ones) = (keys(0), keys(1));
+                let least = zeros[0].min(ones[0]) >> 4;
+                for (i, cost) in costs.iter_mut().enumerate() {
+                    let key = zeros[i].min(ones[7 - i]);
+                    *cost = (key >> 4) - least;
+                    from.0[8 * packet + i] = (8 * packet) as i8 + (key & 7) as i8;
+                    bits.0[8 * packet + i] = -((key >> 3 & 1) as i8);
+                }
+            }
+            (from, bits)
+        }
+
+        fn signs(bits: &[Bytes], out: &mut [u64]) {
+            for (bits, out) in bits.iter().zip(out) {
+                *out = bits.0.iter().rev().fold(0, |word, &bit| word << 1 | u64::from(bit < 0));
             }
         }
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
-    fn fill_fast(soft: &[i8], rate: Rate, lane: &mut [[u16; 32]]) {
-        let (zero, loud, weights) = (_mm512_setzero_si512(), _mm512_set1_epi8(LOUDEST), _mm512_set1_epi16(32 << 8 | 1));
-        let mut at = 0;
-        for (block, mask) in lane.iter_mut().zip(rate.masks()) {
-            let (ahead, mut last) = (soft.get(at..).unwrap_or(&[]), [0; 64]);
-            let values = ahead.first_chunk().unwrap_or_else(|| {
-                last[..ahead.len()].copy_from_slice(ahead);
-                &last
+    struct Wide;
+
+    #[cfg(target_arch = "x86_64")]
+    mod wide {
+        use super::{Bytes, Costs, DEAR, STAY};
+        use core::arch::x86_64::{
+            __m512i, _mm512_abs_epi8, _mm512_adds_epi8, _mm512_adds_epu16, _mm512_and_si512,
+            _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64,
+            _mm512_inserti64x4, _mm512_load_si512, _mm512_mask_blend_epi16, _mm512_mask_sub_epi8, _mm512_max_epi8, _mm512_max_epu16,
+            _mm512_min_epu8, _mm512_min_epu16, _mm512_movepi8_mask, _mm512_movm_epi8, _mm512_or_si512, _mm512_permutexvar_epi8,
+            _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_slli_epi16, _mm512_srli_epi16,
+            _mm512_store_si512, _mm512_sub_epi8, _mm512_sub_epi16, _mm512_test_epi8_mask, _mm512_xor_si512,
+        };
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn load(from: &Bytes) -> __m512i {
+            // SAFETY: `Bytes` is 64 readable bytes, aligned to 64.
+            unsafe { _mm512_load_si512(from.0.as_ptr().cast()) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn store(to: &mut Bytes, value: __m512i) {
+            // SAFETY: `Bytes` is 64 writable bytes, aligned to 64.
+            unsafe { _mm512_store_si512(to.0.as_mut_ptr().cast(), value) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn load_costs(from: &Costs) -> [__m512i; 2] {
+            // SAFETY: `Costs` is 128 readable bytes, aligned to 64.
+            unsafe { [_mm512_load_si512(from.0.as_ptr().cast()), _mm512_load_si512(from.0.as_ptr().add(32).cast())] }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn store_costs([low, high]: [__m512i; 2]) -> Costs {
+            let mut out = Costs([0; 64]);
+            // SAFETY: `Costs` is 128 writable bytes, aligned to 64.
+            unsafe {
+                _mm512_store_si512(out.0.as_mut_ptr().cast(), low);
+                _mm512_store_si512(out.0.as_mut_ptr().add(32).cast(), high);
+            }
+            out
+        }
+
+        /// Eight 16-bit numbers, one for each hex digit of `digits` from the right, as `digit * times + plus`.
+        const fn eight(digits: u32, times: u16, plus: u16) -> Costs {
+            let (mut out, mut i) = ([0; 64], 0);
+            while i < 64 {
+                out[i] = (digits >> (4 * (i % 8)) & 15) as u16 * times + plus;
+                i += 1;
+            }
+            Costs(out)
+        }
+
+        /// Reorders each packet's eight costs. The digits of `ORDER` from the right say which cost goes first.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn swap<const ORDER: u32>(value: __m512i) -> __m512i {
+            _mm512_shuffle_epi8(value, load_costs(const { &eight(ORDER, 0x0202, 0x0100) })[0])
+        }
+
+        /// Compares each number with its partner. Places marked in `HIGH` keep the larger one.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn exchange<const PARTNER: u32, const HIGH: u32>(value: __m512i) -> __m512i {
+            let other = swap::<PARTNER>(value);
+            _mm512_mask_blend_epi16(HIGH * 0x0101_0101, _mm512_min_epu16(value, other), _mm512_max_epu16(value, other))
+        }
+
+        /// Bitonic sort of every packet's eight numbers.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn sort(value: __m512i) -> __m512i {
+            let value = exchange::<0x6745_2301, 0b1010_1010>(value);
+            let value = exchange::<0x4567_0123, 0b1100_1100>(value);
+            let value = exchange::<0x6745_2301, 0b1010_1010>(value);
+            let value = exchange::<0x0123_4567, 0b1111_0000>(value);
+            let value = exchange::<0x5476_1032, 0b1100_1100>(value);
+            exchange::<0x6745_2301, 0b1010_1010>(value)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn first(a: &[Bytes], b: &[Bytes], out: &mut [Bytes]) {
+            for ((a, b), out) in a.iter().zip(b).zip(out) {
+                let (a, b) = (load(a), load(b));
+                let least = _mm512_min_epu8(_mm512_abs_epi8(a), _mm512_abs_epi8(b));
+                store(out, _mm512_mask_sub_epi8(least, _mm512_movepi8_mask(_mm512_xor_si512(a, b)), _mm512_setzero_si512(), least));
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn second((a, b): (&[Bytes], &[Bytes]), from: &Bytes, bits: &[Bytes], out: &mut [Bytes]) {
+            let (from, lowest) = (load(from), _mm512_set1_epi8(-127));
+            for (((a, b), bits), out) in a.iter().zip(b).zip(bits).zip(out) {
+                let (a, b) = (_mm512_permutexvar_epi8(from, load(a)), _mm512_permutexvar_epi8(from, load(b)));
+                let a = _mm512_sub_epi8(_mm512_xor_si512(a, load(bits)), load(bits));
+                store(out, _mm512_max_epi8(lowest, _mm512_adds_epi8(b, a)));
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn merge(a: &mut [Bytes], b: &[Bytes], from: &Bytes) {
+            for (a, b) in a.iter_mut().zip(b) {
+                store(a, _mm512_xor_si512(_mm512_permutexvar_epi8(load(from), load(a)), load(b)));
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn pick(of: &Bytes, from: &Bytes) -> Bytes {
+            let mut out = STAY;
+            store(&mut out, _mm512_permutexvar_epi8(load(from), load(of)));
+            out
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn price(soft: &[Bytes]) -> [Costs; 2] {
+            let zero = _mm512_setzero_si512();
+            let mut sums = [[zero; 2]; 2];
+            for soft in soft {
+                let soft = load(soft);
+                for (sums, cost) in sums.iter_mut().zip([_mm512_max_epi8(zero, _mm512_sub_epi8(zero, soft)), _mm512_max_epi8(zero, soft)]) {
+                    sums[0] = _mm512_adds_epu16(sums[0], _mm512_cvtepu8_epi16(_mm512_castsi512_si256(cost)));
+                    sums[1] = _mm512_adds_epu16(sums[1], _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(cost)));
+                }
+            }
+            [store_costs(sums[0]), store_costs(sums[1])]
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn add(costs: &mut Costs, more: &Costs) {
+            let (old, more) = (load_costs(costs), load_costs(more));
+            *costs = store_costs([0, 1].map(|i| {
+                let sum = _mm512_adds_epu16(old[i], more[i]);
+                let least = _mm512_min_epu16(sum, swap::<0x3210_7654>(sum));
+                let least = _mm512_min_epu16(least, swap::<0x5476_1032>(least));
+                let least = _mm512_min_epu16(least, swap::<0x6745_2301>(least));
+                _mm512_min_epu16(_mm512_sub_epi16(sum, least), _mm512_set1_epi16(DEAR.cast_signed()))
+            }));
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn fork(costs: &mut Costs, price: &[Costs; 2], open: u64) -> (Bytes, Bytes) {
+            let (old, zeros, ones) = (load_costs(costs), load_costs(&price[0]), load_costs(&price[1]));
+            let dear = _mm512_set1_epi16(DEAR.cast_signed());
+            let both = [0, 1].map(|i| {
+                let zeros = _mm512_min_epu16(dear, _mm512_adds_epu16(old[i], zeros[i]));
+                let ones = _mm512_min_epu16(dear, _mm512_adds_epu16(old[i], ones[i]));
+                let ones = _mm512_mask_blend_epi16((open >> (32 * i) & 0xFFFF_FFFF) as u32, dear, ones);
+                let zeros = sort(_mm512_or_si512(_mm512_slli_epi16::<4>(zeros), load_costs(const { &eight(0x7654_3210, 1, 0) })[0]));
+                let ones = sort(_mm512_or_si512(_mm512_slli_epi16::<4>(ones), load_costs(const { &eight(0x7654_3210, 1, 8) })[0]));
+                let least = swap::<0>(_mm512_min_epu16(zeros, ones));
+                let keys = _mm512_min_epu16(zeros, swap::<0x0123_4567>(ones));
+                (keys, _mm512_sub_epi16(_mm512_srli_epi16::<4>(keys), _mm512_srli_epi16::<4>(least)))
             });
-            // SAFETY: `values` is 64 readable bytes.
-            let values = unsafe { _mm512_loadu_si512(values.as_ptr().cast()) };
-            let values = _mm512_max_epi8(_mm512_min_epi8(values, loud), _mm512_sub_epi8(zero, loud));
-            let values = _mm512_mask_sub_epi8(values, scramble(at), zero, values);
-            let pairs = _mm512_add_epi8(_mm512_maskz_expand_epi8(mask, values), loud);
-            // SAFETY: `block` is 64 writable bytes.
-            unsafe { _mm512_storeu_si512(block.as_mut_ptr().cast(), _mm512_maddubs_epi16(pairs, weights)) };
-            at += mask.count_ones() as usize;
+            *costs = store_costs(both.map(|(_, costs)| costs));
+            let [low, high] = both.map(|(keys, _)| _mm512_cvtepi16_epi8(keys));
+            let keys = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+            let (mut from, mut bits) = (STAY, STAY);
+            let packet = _mm512_and_si512(load(&STAY), _mm512_set1_epi8(56));
+            store(&mut from, _mm512_or_si512(packet, _mm512_and_si512(keys, _mm512_set1_epi8(7))));
+            store(&mut bits, _mm512_movm_epi8(_mm512_test_epi8_mask(keys, _mm512_set1_epi8(8))));
+            (from, bits)
         }
-    }
 
-    fn trellis(lane: &[u16], k: usize, choices: &mut [Choices]) {
-        let mut paths = [0u32; 64];
-        for (t, (&pair, choices)) in lane.iter().zip(choices).enumerate() {
-            let costs = COSTS[usize::from(pair & 1023)][0].to_le_bytes().map(u32::from);
-            let old = paths;
-            choices[k] = 0;
-            for (state, path) in paths.iter_mut().enumerate() {
-                let (from, sent) = (state << 1 & 63, usize::from(OUTPUTS[state] & 3));
-                let (even, odd) = (old[from] + costs[sent], old[from | 1] + costs[sent ^ 3]);
-                debug_assert!(t < TAIL || even.abs_diff(odd) <= 120, "too far apart for the 8-bit twin");
-                let take = t >= TAIL && odd < even;
-                *path = if take { odd } else { even };
-                choices[k] |= u64::from(take) << state;
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        pub fn signs(bits: &[Bytes], out: &mut [u64]) {
+            for (bits, out) in bits.iter().zip(out) {
+                *out = _mm512_movepi8_mask(load(bits));
             }
         }
     }
 
+    /// Hands a step to its AVX-512 twin.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f")]
-    fn register(table: &[u8; 64]) -> __m512i {
-        // SAFETY: `table` is 64 readable bytes.
-        unsafe { _mm512_loadu_si512(table.as_ptr().cast()) }
+    macro_rules! widen {
+        ($(fn $name:ident($($part:ident: $kind:ty),*) $(-> $out:ty)?;)*) => {
+            impl Lanes for Wide {
+                $(
+                    #[inline(always)]
+                    fn $name($($part: $kind),*) $(-> $out)? {
+                        // SAFETY: `Wide` is private and only used by `decode_wide`, which needs the same features.
+                        unsafe { wide::$name($($part),*) }
+                    }
+                )*
+            }
+        };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    widen! {
+        fn first(a: &[Bytes], b: &[Bytes], out: &mut [Bytes]);
+        fn second(both: (&[Bytes], &[Bytes]), from: &Bytes, bits: &[Bytes], out: &mut [Bytes]);
+        fn merge(a: &mut [Bytes], b: &[Bytes], from: &Bytes);
+        fn pick(of: &Bytes, from: &Bytes) -> Bytes;
+        fn price(soft: &[Bytes]) -> [Costs; 2];
+        fn add(costs: &mut Costs, more: &Costs);
+        fn fork(costs: &mut Costs, price: &[Costs; 2], open: u64) -> (Bytes, Bytes);
+        fn signs(bits: &[Bytes], out: &mut [u64]);
+    }
+
+    /// Successive cancellation list decoding (Tal and Vardy 2015) with 8 guesses. Guesses never move: every block
+    /// remembers where its guesses came from, and values are looked up through that.
+    #[derive(Clone, Debug)]
+    struct Work {
+        /// Soft values of the blocks in progress. A block of `n` outputs lives at `n..2n`.
+        soft: Vec<Bytes>,
+        bits: Vec<Bytes>,
+        costs: Costs,
+        /// For each block size, where the guesses came from after its last block and after its first half.
+        from: [[Bytes; 2]; LEVELS],
+        words: Vec<u64>,
+    }
+
+    #[inline(always)]
+    fn decode_with<L: Lanes>(work: &mut Work, steps: &[Step], open: &[u64]) {
+        work.costs = Costs(core::array::from_fn(|i| if i % 8 == 0 { 0 } else { DEAR }));
+        for &(task, log, at) in steps {
+            let (log, size, at) = (usize::from(log), 1 << log, usize::from(at));
+            let half = size / 2;
+            let (soft, above) = work.soft.split_at_mut(size);
+            let above = &above[..size];
+            let bits = &mut work.bits[at..at + size];
+            match task {
+                Task::First => L::first(&above[..half], &above[half..], &mut soft[half..]),
+                Task::Second => {
+                    let from = work.from[log - 1][0];
+                    work.from[log][1] = from;
+                    L::second(above.split_at(half), &from, &bits[..half], &mut soft[half..]);
+                }
+                Task::Merge => {
+                    let from = work.from[log - 1][0];
+                    work.from[log][0] = L::pick(&work.from[log][1], &from);
+                    let (a, b) = bits.split_at_mut(half);
+                    L::merge(a, b, &from);
+                }
+                Task::Empty => {
+                    L::add(&mut work.costs, &L::price(above)[0]);
+                    bits.fill(ZERO);
+                    work.from[log][0] = STAY;
+                }
+                Task::Repeat => {
+                    let (from, bit) = L::fork(&mut work.costs, &L::price(above), open[at + size - 1]);
+                    bits.fill(bit);
+                    work.from[log][0] = from;
+                }
+            }
+        }
+        L::signs(&work.bits[..work.words.len()], &mut work.words);
+        transform(&mut work.words);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-    fn trellis_fast<const N: usize>(lanes: &[Lane], choices: &mut [Choices]) {
-        const EVEN: [u8; 64] = {
-            let (mut out, mut state) = ([0; 64], 0);
-            while state < 64 {
-                out[state] = (state as u8) << 1 & 63;
-                state += 1;
-            }
-            out
-        };
-        let steps = choices.len();
-        let lanes: [&[u16]; N] = core::array::from_fn(|k| &lanes[k].as_flattened()[..steps]);
-        let (even, sent) = (register(&EVEN), register(&OUTPUTS));
-        let odd = _mm512_add_epi8(even, _mm512_set1_epi8(1));
-        let mut paths = [_mm512_setzero_si512(); N];
-        for t in 0..steps {
-            for k in 0..N {
-                let [costs, total] = &COSTS[usize::from(lanes[k][t] & 1023)];
-                let cost = _mm512_shuffle_epi8(_mm512_set1_epi32(costs.cast_signed()), sent);
-                let stay = _mm512_add_epi8(_mm512_permutexvar_epi8(even, paths[k]), cost);
-                if t < TAIL {
-                    paths[k] = stay;
-                    continue;
-                }
-                let rest = _mm512_sub_epi8(_mm512_set1_epi32(total.cast_signed()), cost);
-                let jump = _mm512_add_epi8(_mm512_permutexvar_epi8(odd, paths[k]), rest);
-                let take = _mm512_movepi8_mask(_mm512_sub_epi8(jump, stay));
-                choices[t][k] = take;
-                paths[k] = _mm512_mask_blend_epi8(take, stay, jump);
-            }
-        }
+    fn decode_wide(work: &mut Work, steps: &[Step], open: &[u64]) {
+        decode_with::<Wide>(work, steps, open);
     }
 
-    #[inline(always)]
-    fn trace(choices: &[Choices], words: &mut [Choices]) {
-        let mut states = [0; LANES];
-        for (choices, words) in choices.chunks(64).zip(words).rev() {
-            for choices in choices.iter().rev() {
-                for (state, choice) in states.iter_mut().zip(choices) {
-                    *state = *state << 1 | choice >> (*state & 63) & 1;
-                }
-            }
-            *words = states.map(|state| state & u64::MAX >> (64 - choices.len()));
-        }
+    /// Swaps rows and columns of 8 by 8 bits (Hacker's Delight, 7-3).
+    const fn flip(mut bits: u64) -> u64 {
+        let mut swap = (bits ^ bits >> 7) & 0x00AA_00AA_00AA_00AA;
+        bits ^= swap ^ swap << 7;
+        swap = (bits ^ bits >> 14) & 0x0000_CCCC_0000_CCCC;
+        bits ^= swap ^ swap << 14;
+        swap = (bits ^ bits >> 28) & 0xF0F0_F0F0;
+        bits ^ swap ^ swap << 28
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f")]
-    fn trace_fast(choices: &[Choices], words: &mut [Choices]) {
-        trace(choices, words);
-    }
-
-    /// Decodes up to eight codewords at once: `load` each, `run`, then `read` them back.
     #[derive(Clone, Debug)]
-    pub struct Viterbi {
-        lanes: Vec<Lane>,
-        choices: Vec<Choices>,
-        words: [Choices; WORDS],
-        sizes: Vec<usize>,
+    struct Job {
+        soft: Vec<i8>,
+        code: &'static Code,
+        out: Vec<u8>,
+        good: bool,
+    }
+
+    /// Decodes codewords that end in a CRC-16, up to eight at once: `load` each, `run`, then `read` them back.
+    #[derive(Clone, Debug)]
+    pub struct Decoder {
+        jobs: Vec<Job>,
+        used: usize,
+        work: Work,
+        steps: Vec<Step>,
+        /// For each input, the lanes of the packets that have data there.
+        open: Vec<u64>,
+        before: Vec<u16>,
+        /// Byte `g` of every word belongs to guess `g`.
+        guesses: Vec<u64>,
         fast: bool,
     }
 
-    impl Default for Viterbi {
+    impl Default for Decoder {
         fn default() -> Self {
             #[cfg(target_arch = "x86_64")]
-            let fast = is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512bw")
-                && is_x86_feature_detected!("avx512vbmi")
-                && is_x86_feature_detected!("avx512vbmi2")
-                && is_x86_feature_detected!("popcnt");
+            let fast = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vbmi");
             #[cfg(not(target_arch = "x86_64"))]
             let fast = false;
             Self { fast, ..Self::portable() }
         }
     }
 
-    impl Viterbi {
+    impl Decoder {
         #[must_use]
-        pub fn portable() -> Self {
-            Self {
-                lanes: vec![[[SILENT; 32]; 136]; LANES],
-                choices: vec![[0; LANES]; STEPS],
-                words: [[0; LANES]; WORDS],
-                sizes: Vec::with_capacity(LANES),
-                fast: false,
-            }
+        pub const fn portable() -> Self {
+            let work = Work { soft: Vec::new(), bits: Vec::new(), costs: Costs([0; 64]), from: [[STAY; 2]; LEVELS], words: Vec::new() };
+            Self { jobs: Vec::new(), used: 0, work, steps: Vec::new(), open: Vec::new(), before: Vec::new(), guesses: Vec::new(), fast: false }
         }
 
         /// # Panics
-        /// If all lanes are taken, or `soft` isn't exactly as long as the coded form of `bytes` bytes.
+        /// If eight codewords are waiting, or `soft` isn't exactly as long as the coded form of `bytes` bytes.
         pub fn load(&mut self, soft: &[i8], rate: Rate, bytes: usize) {
-            assert!(bytes <= LONGEST && soft.len() == rate.coded_bits(bytes));
-            let lane = &mut self.lanes[self.sizes.len()][..(8 * bytes + TAIL).div_ceil(32)];
-            self.sizes.push(bytes);
-            #[cfg(target_arch = "x86_64")]
-            if self.fast {
-                // SAFETY: `fast` is only set once every feature was detected.
-                return unsafe { fill_fast(soft, rate, lane) };
+            assert!(self.used < LANES && (2..=rate.longest()).contains(&bytes) && soft.len() == rate.coded_bits(bytes));
+            let code = rate.code(bytes);
+            if self.jobs.len() == self.used {
+                self.jobs.push(Job { soft: Vec::new(), code, out: Vec::new(), good: false });
             }
-            fill(soft, rate, lane);
+            let job = &mut self.jobs[self.used];
+            self.used += 1;
+            job.code = code;
+            job.soft.clear();
+            job.soft.resize(code.skip, 0);
+            for (at, soft) in soft.chunks(64).enumerate() {
+                let flip = scramble(64 * at);
+                job.soft.extend(soft.iter().enumerate().map(|(i, &v)| if flip >> i & 1 == 1 { -v.max(-127) } else { v.max(-127) }));
+            }
+            job.soft.resize(code.size, 127);
         }
 
         pub fn run(&mut self) {
-            let longest = 8 * self.sizes.iter().max().unwrap_or(&0) + TAIL;
-            let choices = &mut self.choices[..longest];
-            for (lane, bytes) in self.lanes.iter_mut().zip(&self.sizes) {
-                lane[(8 * bytes + TAIL).div_ceil(32)..longest.div_ceil(32)].fill([SILENT; 32]);
+            let mut waiting: Vec<usize> = (0..core::mem::take(&mut self.used)).collect();
+            while let Some(&one) = waiting.first() {
+                let size = self.jobs[one].code.size;
+                let now: Vec<usize> = waiting.extract_if(.., |job| self.jobs[*job].code.size == size).collect();
+                self.decode(&now, size);
             }
-            #[cfg(target_arch = "x86_64")]
-            if self.fast {
-                // SAFETY: `fast` is only set once every feature was detected.
-                unsafe {
-                    if self.sizes.len() == 1 { trellis_fast::<1>(&self.lanes, choices) } else { trellis_fast::<LANES>(&self.lanes, choices) }
-                }
-            }
-            for (k, bytes) in self.sizes.drain(..).enumerate() {
-                if !self.fast {
-                    trellis(self.lanes[k].as_flattened(), k, choices);
-                }
-                choices[8 * bytes + TAIL..].iter_mut().for_each(|choices| choices[k] = 0);
-            }
-            #[cfg(target_arch = "x86_64")]
-            if self.fast {
-                // SAFETY: `fast` is only set once every feature was detected.
-                return unsafe { trace_fast(&choices[TAIL..], &mut self.words) };
-            }
-            trace(&choices[TAIL..], &mut self.words);
         }
 
-        pub fn read(&self, lane: usize, out: &mut [u8]) {
-            for (out, words) in out.chunks_mut(8).zip(&self.words) {
-                out.copy_from_slice(&words[lane].to_le_bytes()[..out.len()]);
+        fn decode(&mut self, jobs: &[usize], size: usize) {
+            let work = &mut self.work;
+            if work.bits.len() < size {
+                work.soft.resize(2 * size, ZERO);
+                work.bits.resize(size, ZERO);
             }
+            work.words.resize(size, 0);
+            self.open.clear();
+            self.open.resize(size, 0);
+            for soft in &mut work.soft[size..2 * size] {
+                *soft = ZERO;
+            }
+            for (k, &job) in jobs.iter().enumerate() {
+                for (to, &soft) in work.soft[size..2 * size].iter_mut().zip(&self.jobs[job].soft) {
+                    to.0.as_chunks_mut::<8>().0[k] = [soft; 8];
+                }
+                for &at in &self.jobs[job].code.data {
+                    self.open[usize::from(at)] |= 255 << (8 * k);
+                }
+            }
+            self.before.clear();
+            self.before.push(0);
+            let mut count = 0;
+            self.before.extend(self.open.iter().map(|open| {
+                count += u16::from(*open != 0);
+                count
+            }));
+            self.steps.clear();
+            schedule(&self.before, (0, size.ilog2() as u8), &mut self.steps);
+            #[cfg(target_arch = "x86_64")]
+            if self.fast {
+                // SAFETY: `fast` is only set once every feature was detected.
+                unsafe { decode_wide(work, &self.steps, &self.open) };
+            }
+            if !self.fast {
+                decode_with::<Plain>(work, &self.steps, &self.open);
+            }
+            for (k, &job) in jobs.iter().enumerate() {
+                let Job { code, out, good, .. } = &mut self.jobs[job];
+                self.guesses.clear();
+                self.guesses.extend(code.data.as_chunks::<8>().0.iter().map(|places| {
+                    flip(u64::from_le_bytes(places.map(|at| (work.words[usize::from(at)] >> (8 * k)) as u8)))
+                }));
+                let mut order: [usize; 8] = core::array::from_fn(|guess| guess);
+                order.sort_by_key(|&guess| work.costs.0[8 * k + guess]);
+                let mut read = |guess: usize| {
+                    out.clear();
+                    out.extend(self.guesses.iter().map(|bytes| (bytes >> (8 * guess)) as u8));
+                    crc16(out) == 0
+                };
+                *good = order.iter().any(|&guess| read(guess));
+                if !*good {
+                    read(order[0]);
+                }
+            }
+        }
+
+        /// The codeword loaded at `place`, and whether its CRC fits. If no guess fits, it's the likeliest one.
+        #[must_use]
+        pub fn read(&self, place: usize) -> (&[u8], bool) {
+            (&self.jobs[place].out, self.jobs[place].good)
         }
     }
 }
@@ -3179,7 +3560,7 @@ pub mod packet {
     #![expect(clippy::cast_precision_loss, reason = "a packet has few symbols")]
     #![expect(clippy::suboptimal_flops, reason = "without FMA, `mul_add` is a slow library call")]
     use crate::codec::{Layer, Packet, Picture, STEPS, Sender};
-    use crate::coding::{self, LANES, Rate, Stream, Viterbi, crc16, encode, soften};
+    use crate::coding::{self, Decoder, LANES, Rate, Stream, crc16, encode, soften};
     use crate::image::Image;
     use crate::modem::LEVEL;
 
@@ -3195,9 +3576,10 @@ pub mod packet {
         }
         out
     };
-    const COPY: usize = Rate::Half.coded_bits(6);
+    /// A header is four bytes and their CRC.
+    const HEADER: (Rate, usize) = (Rate::TwoNinths, 6);
     pub const HEADER_AT: usize = 2 * PREAMBLE.len();
-    pub const PAYLOAD_AT: usize = HEADER_AT + 2 * COPY;
+    pub const PAYLOAD_AT: usize = HEADER_AT + HEADER.0.coded_bits(HEADER.1);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Header {
@@ -3240,11 +3622,12 @@ pub mod packet {
                 step: take(4) as u8,
                 image: take(4) as u8,
             })
+            .filter(|header| usize::from(header.bytes) + 2 <= header.rate.longest())
         }
 
         #[must_use]
         pub const fn symbols(self) -> usize {
-            PAYLOAD_AT / 2 + self.rate.coded_bits(self.bytes as usize + 2).div_ceil(2)
+            PAYLOAD_AT / 2 + self.rate.coded_bits(self.bytes as usize + 2) / 2
         }
 
         /// Finds the packet's tiles, or `None` if the picture has no such group. Tiles in a group never touch
@@ -3296,16 +3679,11 @@ pub mod packet {
         }
     }
 
-    fn write(header: Header, payload: &[u8], sent: &mut Sent) {
-        let out = &mut sent.stream;
-        sent.frames.push((out.len() / 2, header));
+    fn write_header(header: Header, out: &mut Stream) {
         out.push(DOUBLED as u64, 64);
         out.push((DOUBLED >> 64) as u64, HEADER_AT - 64);
         let ([a, b, c, d], [low, high]) = (header.pack(), crc16(&header.pack()).to_le_bytes());
-        encode(&[a, b, c, d, low, high], Rate::Half, out);
-        encode(&[a, b, c, d, low, high], Rate::Half, out);
-        encode(payload, header.rate, out);
-        out.push(0, out.len() % 2);
+        encode(&[a, b, c, d, low, high], HEADER.0, out);
     }
 
     /// A layer's extra copies follow once the whole layer has been sent, so that copies sit far apart.
@@ -3331,7 +3709,7 @@ pub mod packet {
                     header.tiles(sender.picture(), &mut tiles)?;
                     let mut payload = Vec::with_capacity(LONGEST + 2);
                     sender.pack(&Packet { layer, step: header.step, tiles: &tiles }, &mut payload)?;
-                    while payload.len() > LONGEST {
+                    while payload.len() + 2 > rate.longest() {
                         if each > 1 {
                             each /= 2;
                             continue 'smaller;
@@ -3348,7 +3726,9 @@ pub mod packet {
             }
             for copy in 0..packets.iter().map(|p| p.2).max().unwrap_or(0) {
                 for (header, payload, _) in packets.iter().filter(|p| p.2 > copy) {
-                    write(*header, payload, &mut sent);
+                    sent.frames.push((sent.stream.len() / 2, *header));
+                    write_header(*header, &mut sent.stream);
+                    encode(payload, header.rate, &mut sent.stream);
                 }
             }
         }
@@ -3369,9 +3749,9 @@ pub mod packet {
 
     /// The signs of everything the receiver knows once it has read the header.
     pub(crate) fn known(header: Header) -> [f32; PAYLOAD_AT] {
-        let mut sent = Sent::default();
-        write(header, &[], &mut sent);
-        let bits = sent.stream.bytes();
+        let mut sent = Stream::default();
+        write_header(header, &mut sent);
+        let bits = sent.bytes();
         core::array::from_fn(|i| if bits[i / 8] >> (i % 8) & 1 == 1 { -1.0 } else { 1.0 })
     }
 
@@ -3393,9 +3773,10 @@ pub mod packet {
     pub struct Receiver {
         picture: Picture,
         image: u8,
-        viterbi: Viterbi,
+        decoder: Decoder,
         soft: Vec<i8>,
-        payloads: Vec<[u8; LONGEST + 2]>,
+        /// What was decoded for each start, and whether its CRC fits.
+        payloads: Vec<([u8; LONGEST + 2], bool)>,
         total: Vec<f32>,
         tiles: Vec<usize>,
     }
@@ -3403,9 +3784,8 @@ pub mod packet {
     impl Receiver {
         #[must_use]
         pub fn new(width: usize, height: usize, number: u8) -> Option<Self> {
-            let (picture, longest) = (Picture::blank(width, height)?, Rate::Half.coded_bits(LONGEST + 2));
-            let (soft, total) = (vec![0; longest], vec![0.0; longest]);
-            Some(Self { picture, image: number % 16, viterbi: Viterbi::default(), soft, payloads: Vec::new(), total, tiles: Vec::new() })
+            let (picture, soft, total) = (Picture::blank(width, height)?, vec![0; coding::SIZE], vec![0.0; coding::SIZE]);
+            Some(Self { picture, image: number % 16, decoder: Decoder::default(), soft, payloads: Vec::new(), total, tiles: Vec::new() })
         }
 
         #[must_use]
@@ -3415,21 +3795,19 @@ pub mod packet {
 
         fn load(&mut self, coded: &[f32], rate: Rate, bytes: usize) {
             let soft = &mut self.soft[..coded.len()];
-            soften(coded, soft);
-            self.viterbi.load(soft, rate, bytes);
+            soften(coded, rate, soft);
+            self.decoder.load(soft, rate, bytes);
         }
 
         fn header(&mut self, lane: usize) -> Result<Header, Lost> {
-            let mut bytes = [0; 6];
-            self.viterbi.read(lane, &mut bytes);
-            let [a, b, c, d, ..] = bytes;
-            let header = Header::unpack([a, b, c, d]).filter(|_| crc16(&bytes) == 0).ok_or(Lost::Header)?;
+            let (&[a, b, c, d, ..], true) = self.decoder.read(lane) else { return Err(Lost::Header) };
+            let header = Header::unpack([a, b, c, d]).ok_or(Lost::Header)?;
             let ours = header.image == self.image && header.tiles(&self.picture, &mut self.tiles).is_some();
             if ours { Ok(header) } else { Err(Lost::Stranger) }
         }
 
-        fn deliver(&mut self, header: Header, payload: &[u8]) -> Result<Header, Lost> {
-            if crc16(payload) != 0 {
+        fn deliver(&mut self, header: Header, (payload, good): ([u8; LONGEST + 2], bool)) -> Result<Header, Lost> {
+            if !good {
                 return Err(Lost::Payload(header));
             }
             header.tiles(&self.picture, &mut self.tiles).ok_or(Lost::Stranger)?;
@@ -3442,15 +3820,11 @@ pub mod packet {
             let mut results = vec![Err(Lost::Short); starts.len()];
             for (starts, results) in starts.chunks(LANES).zip(results.chunks_mut(LANES)) {
                 for (&start, result) in starts.iter().zip(&mut *results) {
-                    let Some(copies) = received.get(2 * start..).and_then(|r| r.get(HEADER_AT..PAYLOAD_AT)) else { continue };
-                    let mut mean = [0.0; COPY];
-                    for (mean, (a, b)) in mean.iter_mut().zip(copies.iter().zip(&copies[COPY..])) {
-                        *mean = 0.5 * (a + b);
-                    }
-                    self.load(&mean, Rate::Half, 6);
+                    let Some(coded) = received.get(2 * start..).and_then(|r| r.get(HEADER_AT..PAYLOAD_AT)) else { continue };
+                    self.load(coded, HEADER.0, HEADER.1);
                     *result = Err(Lost::Header);
                 }
-                self.viterbi.run();
+                self.decoder.run();
                 for (lane, result) in results.iter_mut().filter(|r| **r == Err(Lost::Header)).enumerate() {
                     *result = self.header(lane);
                 }
@@ -3479,13 +3853,14 @@ pub mod packet {
                         self.total.iter_mut().zip(coded(i)).for_each(|(sum, value)| *sum += weight * tame(*value));
                     }
                     self.total[..count].iter_mut().for_each(|sum| *sum *= LEVEL / strength);
-                    soften(&self.total[..count], &mut self.soft[..count]);
-                    self.viterbi.load(&self.soft[..count], header.rate, bytes);
+                    soften(&self.total[..count], header.rate, &mut self.soft[..count]);
+                    self.decoder.load(&self.soft[..count], header.rate, bytes);
                 }
-                self.viterbi.run();
+                self.decoder.run();
                 for (lane, copies) in batch.iter().enumerate() {
-                    let (_, header, first) = copies[0];
-                    self.viterbi.read(lane, &mut self.payloads[first][..usize::from(header.bytes) + 2]);
+                    let ((bytes, good), (to, fits)) = (self.decoder.read(lane), &mut self.payloads[copies[0].2]);
+                    to[..bytes.len()].copy_from_slice(bytes);
+                    *fits = good;
                 }
             }
         }
@@ -3497,23 +3872,23 @@ pub mod packet {
             let mut found: Vec<Found> = Vec::with_capacity(starts.len());
             for (i, result) in results.iter_mut().enumerate() {
                 let Ok(header) = *result else { continue };
-                if 2 * (starts[i] + header.symbols()) - header.rate.coded_bits(usize::from(header.bytes) + 2) % 2 > received.len() {
+                if 2 * (starts[i] + header.symbols()) > received.len() {
                     *result = Err(Lost::Short);
                 } else {
                     found.push((u32::from_le_bytes(header.pack()), header, i));
                 }
             }
-            found.sort_unstable_by_key(|&(key, header, i)| (header.bytes, key, i));
+            // Codewords of similar length share most of their data positions, which makes batches of them quicker.
+            found.sort_unstable_by_key(|&(key, header, i)| (header.symbols(), key, i));
             let groups: Vec<&[Found]> = found.chunk_by(|a, b| a.0 == b.0).collect();
-            self.payloads.resize(self.payloads.len().max(starts.len()), [0; LONGEST + 2]);
+            self.payloads.resize(self.payloads.len().max(starts.len()), ([0; LONGEST + 2], false));
             self.payloads((received, starts), &groups);
-            let good = |me: &Self, &(_, header, i): &Found| crc16(&me.payloads[i][..usize::from(header.bytes) + 2]) == 0;
             // A copy with a clean header and a wrecked payload can spoil the sum, so then each gets its own try.
-            let alone: Vec<&[Found]> = groups.iter().filter(|g| g.len() > 1 && !good(self, &g[0])).flat_map(|g| g.chunks(1)).collect();
+            let alone: Vec<&[Found]> = groups.iter().filter(|g| g.len() > 1 && !self.payloads[g[0].2].1).flat_map(|g| g.chunks(1)).collect();
             self.payloads((received, starts), &alone);
             let mut first: Vec<usize> = (0..starts.len()).collect();
             for group in groups {
-                let best = group.iter().find(|one| good(self, one)).unwrap_or(&group[0]).2;
+                let best = group.iter().find(|one| self.payloads[one.2].1).unwrap_or(&group[0]).2;
                 self.payloads[group[0].2] = self.payloads[best];
                 for one in group {
                     first[one.2] = group[0].2;
@@ -3523,8 +3898,7 @@ pub mod packet {
                 if first[i] < i {
                     results[i] = results[first[i]];
                 } else if let Ok(header) = results[i] {
-                    let payload = self.payloads[i];
-                    results[i] = self.deliver(header, &payload[..usize::from(header.bytes) + 2]);
+                    results[i] = self.deliver(header, self.payloads[i]);
                 }
             }
             results
@@ -3663,7 +4037,6 @@ pub mod sync {
     struct Peak {
         at: usize,
         late: f32,
-        score: f32,
     }
 
     /// Finds packets in a stream of samples, whatever their timing, phase and strength.
@@ -3733,7 +4106,7 @@ pub mod sync {
             let peaks: Vec<Peak> = picked.map(|i| {
                 let [a, b, c] = [scores[i - 1], scores[i], scores[i + 1]].map(f32::sqrt);
                 let late = (0.5 * (a - c) / (a - 2.0 * b + c)).clamp(-0.5, 0.5);
-                Peak { at: i + from - NEAR, late: if late.is_finite() { late } else { 0.0 }, score: b }
+                Peak { at: i + from - NEAR, late: if late.is_finite() { late } else { 0.0 } }
             }).collect();
             let mut heads = Vec::with_capacity(peaks.len() * PAYLOAD_AT);
             for &peak in &peaks {
@@ -3744,13 +4117,7 @@ pub mod sync {
             let starts: Vec<usize> = (0..peaks.len()).map(|i| i * PAYLOAD_AT / 2).collect();
             for (peak, header) in peaks.into_iter().zip(receiver.headers(&heads, &starts)) {
                 let Ok(header) = header else { continue };
-                // Copies of a packet never start this close together. The second copy of a header can look like a
-                // preamble, though, and then the same packet shows up twice.
-                match self.waiting.iter_mut().find(|(old, h)| *h == header && old.at.abs_diff(peak.at) < HEAD) {
-                    Some(twin) if twin.0.score >= peak.score => {}
-                    Some(twin) => twin.0 = peak,
-                    None => self.waiting.push((peak, header)),
-                }
+                self.waiting.push((peak, header));
             }
         }
 
@@ -3875,25 +4242,24 @@ pub mod choose {
         out
     };
     const HOLES: [f64; 4] = [0.125, 0.25, 0.5, 1.0];
-    /// Fitted to simulated losses: below the first number of dB everything is lost. Above it, the packet fails with
-    /// chance `1 - exp(-(bits + a) * exp(b + c x + d x^2 + e x^3))` at `x` dB. `check` compares this with the decoder.
-    const LOSSES: [[f64; 6]; 5] = [
-        [-6.0, -7.5, -4.39671, -1.03091, -0.18017, -0.0153],
-        [-4.0, -13.1, -2.94527, -0.51324, -0.132, -0.01303],
-        [-1.2, -16.5, -2.56197, -0.25745, -0.1213, -0.00958],
-        [-0.6, -18.9, -2.32178, -0.10376, -0.09226, -0.0091],
-        [-0.3, -24.8, -2.12042, -0.04502, -0.08, -0.00859],
+    /// Fitted to simulated losses: a packet fails with chance `1 - exp(-exp(a + b x + c x^2))`, `x` dB above `BASES`.
+    /// Each of a, b and c is a parabola in `ln(bytes / 64)`. `check` compares this with the decoder.
+    const LOSSES: [[[f64; 3]; 3]; 5] = [
+        [[-4.53592, -1.11837, -0.26035], [-4.64366, -1.83783, -0.27474], [-0.80589, -0.42547, -0.07093]],
+        [[-2.09819, -0.10059, -0.11729], [-3.61714, -1.35905, -0.21627], [-0.69474, -0.3754, -0.06782]],
+        [[-1.623, -0.01787, -0.15009], [-3.36886, -1.3231, -0.2338], [-0.64898, -0.36406, -0.06865]],
+        [[-1.44315, 0.23483, -0.09066], [-3.28366, -1.06313, -0.13381], [-0.64465, -0.30952, -0.0446]],
+        [[-1.57913, 0.46808, -0.08665], [-3.1245, -0.92289, -0.13253], [-0.59069, -0.28575, -0.04618]],
     ];
+    const BASES: [f64; 5] = [-2.6, -0.5, 1.1, 3.0, 5.1];
 
     /// The chance that the decoder gets a codeword of `bytes` bytes wrong at `db` of Es/N0. Needs at least 6 bytes.
     #[must_use]
     pub fn loss(rate: Rate, bytes: usize, db: f64) -> f64 {
-        let [floor, extra, curve @ ..] = LOSSES[rate as usize];
-        if db < floor {
-            return 1.0;
-        }
-        let log = curve.iter().rev().copied().reduce(|sum, next| sum * db + next).unwrap_or(0.0);
-        -(-(8.0 * bytes as f64 + extra) * log.exp()).exp_m1()
+        let (x, long) = (db - BASES[rate as usize], (bytes as f64 / 64.0).ln());
+        let [a, b, c] = LOSSES[rate as usize].map(|[a, b, c]| a + long * (b + long * c));
+        // The parabola turns around where everything is lost anyway.
+        if 2.0 * c * x > -b { 1.0 } else { -(-(a + x * (b + x * c)).exp()).exp_m1() }
     }
 
     /// 64 equally likely strengths, in dB, of a signal that fades (Rayleigh) around `db`.
@@ -3913,7 +4279,7 @@ pub mod choose {
             let mut next = Vec::with_capacity(all.len() * (fades.len() + 1));
             for &(so_far, chance) in &all {
                 for &db in fades {
-                    let heard = 1.0 - loss(Rate::Half, 6, db + 3.01);
+                    let heard = 1.0 - loss(Rate::TwoNinths, 6, db);
                     let sum = if so_far < -99.0 { db } else { 10.0 * (10f64.powf(so_far / 10.0) + 10f64.powf(db / 10.0)).log10() };
                     next.push((so_far, chance * share * (1.0 - heard)));
                     next.push((sum, chance * share * heard));
@@ -4101,7 +4467,7 @@ pub mod choose {
                         let share = group.len() as f64 / tiles as f64;
                         let harm = group.iter().fold(Harm::default(), |sum, &tile| sum.plus(1.0, &Harm { share: 0.0, at: harm(tile) }));
                         for (i, Code { rate, copies }) in CODES.into_iter().enumerate() {
-                            let symbols = PAYLOAD_AT / 2 + rate.coded_bits(bytes + 2).div_ceil(2);
+                            let symbols = PAYLOAD_AT / 2 + rate.coded_bits(bytes + 2) / 2;
                             air[number % 4][i] += f64::from(copies) * symbols as f64 / self.pixels;
                             for (lost, losses) in lost.iter_mut().zip(losses) {
                                 let lost = &mut lost[number % 4][i];

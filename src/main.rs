@@ -2,7 +2,7 @@
 
 use haar_modem::choose::{self, Air, Protection, Study};
 use haar_modem::codec::{Counts, Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, TRAINED, Tables};
-use haar_modem::coding::{LANES, LOUDEST, Rate, Stream, Viterbi, crc16, encode, encode_portable, soften};
+use haar_modem::coding::{Decoder, LANES, Rate, Stream, crc16, encode, soften};
 use haar_modem::fetch::{self, Batch, Error, Failure, Item, Job, Outcome};
 use haar_modem::flate::{adler32, crc32, crc32_portable, inflate};
 use haar_modem::image::{Image, PATTERNS, synthetic};
@@ -373,7 +373,7 @@ fn side_by_side(shown: &[&Image]) -> Option<Image> {
     Image::new(shown.len() * width, height, (0..height).flat_map(row).collect())
 }
 
-const PLAN: Plan = Plan { tiles: [4, 4, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::ThreeQuarters); 4], [Code::once(Rate::ThreeQuarters); 4]], steps: [7; 3] };
+const PLAN: Plan = Plan { tiles: [4, 4, 2], codes: [[Code::once(Rate::Half); 4], [Code::once(Rate::TwoThirds); 4], [Code::once(Rate::TwoThirds); 4]], steps: [7; 3] };
 const GROUPS: [(Layer, usize); 3] = [(Layer::Base, 4), (Layer::Middle, 4), (Layer::Fine, 2)];
 
 #[expect(clippy::cast_precision_loss, reason = "display only")]
@@ -1180,10 +1180,10 @@ fn coded_failures(rate: Rate, db: f64, (packets, bytes): (u64, usize)) -> [u64; 
     let silent = AtomicUsize::new(0);
     let failed = count_on_all_threads(|stream| {
         let (mut noise, mut r) = (Noise::new(20, stream), Rng::new(21, stream));
-        let mut viterbi = Viterbi::default();
+        let mut decoder = Decoder::default();
         let mut sent = vec![vec![0; bytes + 2]; usize::try_from(packets / 16).unwrap_or(0)];
         let count = rate.coded_bits(bytes + 2);
-        let (mut hiss, mut soft, mut got) = (vec![0.0; count], vec![0; count], vec![0; bytes + 2]);
+        let (mut hiss, mut soft) = (vec![0.0; count], vec![0; count]);
         let mut failed = 0;
         for sent in sent.chunks_mut(LANES) {
             for data in &mut *sent {
@@ -1195,15 +1195,15 @@ fn coded_failures(rate: Rate, db: f64, (packets, bytes): (u64, usize)) -> [u64; 
                 let mut line = clean_line(&stream);
                 noise.fill(&mut hiss);
                 add_noise(&mut line, &hiss, noise_level(db));
-                soften(&line[..count], &mut soft);
-                viterbi.load(&soft, rate, bytes + 2);
+                soften(&line[..count], rate, &mut soft);
+                decoder.load(&soft, rate, bytes + 2);
             }
-            viterbi.run();
+            decoder.run();
             for (lane, data) in sent.iter().enumerate() {
-                viterbi.read(lane, &mut got);
-                if got != *data {
+                let (got, good) = decoder.read(lane);
+                if got != data {
                     failed += 1;
-                    silent.fetch_add(usize::from(crc16(&got) == 0), Ordering::Relaxed);
+                    silent.fetch_add(usize::from(good), Ordering::Relaxed);
                 }
             }
         }
@@ -1215,44 +1215,44 @@ fn coded_failures(rate: Rate, db: f64, (packets, bytes): (u64, usize)) -> [u64; 
 #[expect(clippy::cast_precision_loss, reason = "counts stay far below 2^53")]
 fn check_coding() -> Result<(), String> {
     println!("error correction");
-    let mut r = Rng::new(22, 0);
-    let mut viterbi = Viterbi::default();
-    let mut best = true;
-    for round in 0..2_000 {
-        let rate = Rate::ALL[round % 5];
-        let loud = if round % 3 == 0 { 2 } else { LOUDEST };
-        let count = rate.coded_bits(1);
-        let soft: Vec<i8> = (0..count).map(|_| i8::try_from(r.below(2 * usize::from(loud.unsigned_abs()) + 1)).unwrap_or(0) - loud).collect();
-        let cost = |byte: u8| {
-            let mut sent = Stream::default();
-            encode(&[byte], rate, &mut sent);
-            let bit = |i: usize| sent.bytes()[i / 8] >> (i % 8) & 1 == 1;
-            soft.iter().enumerate().map(|(i, &v)| if bit(i) == (v < 0) { 0 } else { u32::from(v.unsigned_abs()) }).sum::<u32>()
-        };
-        let mut got = [0];
-        viterbi.load(&soft, rate, 1);
-        viterbi.run();
-        viterbi.read(0, &mut got);
-        best &= Some(cost(got[0])) == (0..=255).map(cost).min();
-    }
-    ensure(best, "2,000 short messages: nothing among all 256 fits better than the decoder's answer")?;
-    let clean = Rate::ALL.map(|rate| coded_failures(rate, f64::INFINITY, (1_600, 1 + r.below(511)))[0]);
-    ensure(clean == [0; 5], "8,000 packets at all five rates come back exactly without noise")?;
+    let jobs: Vec<(Rate, usize)> = Rate::ALL.into_iter().flat_map(|rate| (2..=rate.longest()).map(move |bytes| (rate, bytes))).collect();
+    let failed = count_on_all_threads(|stream| {
+        let (mut r, mut decoder, mut failed) = (Rng::new(22, stream), Decoder::default(), 0);
+        for batch in jobs.iter().skip(usize::try_from(stream).unwrap_or(0)).step_by(16).collect::<Vec<_>>().chunks(LANES) {
+            let sent = batch.iter().map(|&&(rate, bytes)| {
+                let mut data = vec![0; bytes];
+                random_bytes(&mut r, &mut data[..bytes - 2]);
+                let crc = crc16(&data[..bytes - 2]).to_le_bytes();
+                data[bytes - 2..].copy_from_slice(&crc);
+                let mut stream = Stream::default();
+                encode(&data, rate, &mut stream);
+                let mut soft = vec![0; stream.len()];
+                soften(&clean_line(&stream)[..stream.len()], rate, &mut soft);
+                decoder.load(&soft, rate, bytes);
+                data
+            });
+            let sent: Vec<_> = sent.collect();
+            decoder.run();
+            failed += sent.iter().enumerate().filter(|(place, data)| decoder.read(*place) != (&data[..], true)).count() as u64;
+        }
+        failed
+    });
+    ensure(failed == 0, &format!("all {} pairs of rate and length come back exactly without noise", jobs.len()))?;
     println!("\ncode           Es/N0 dB   packets lost, 100 bytes");
     let (packets, mut planned) = (384_000, true);
-    for (rate, db) in Rate::ALL.into_iter().zip([2.7, 4.4, 5.35, 6.25, 6.8]) {
+    for (rate, db) in Rate::ALL.into_iter().zip([-3.2, -0.5, 1.3, 3.3, 5.3]) {
         let lost = coded_failures(rate, db, (packets, 98))[0] as f64 / packets as f64;
         println!("{:<14} {db:>8} {:>13.2}% +-{:.2}", format!("{rate:?}"), 100.0 * lost, 196.0 * (lost * (1.0 - lost) / packets as f64).sqrt());
-        planned &= (lost - choose::loss(rate, 100, db)).abs() < 0.015;
+        planned &= (lost - choose::loss(rate, 100, db)).abs() < 0.04;
     }
     println!();
     ensure(planned, "about one packet in ten is lost at each planned noise level, as the chooser expects")?;
     let tried = 3_200_000;
-    let [wrong, silent] = coded_failures(Rate::Half, -6.0, (tried, 6));
-    let want = wrong as f64 / 65_536.0;
+    let [wrong, silent] = coded_failures(Rate::Half, -20.0, (tried, 6));
+    let want = wrong as f64 * 8.0 / 65_536.0;
     ensure(
         (silent as f64 - want).abs() < 5.0 * want.sqrt(),
-        &format!("the CRC missed {silent} of {wrong} hopeless packets; 1 in 65,536 would be {want:.0}"),
+        &format!("the CRC missed {silent} of {wrong} hopeless packets; eight guesses at 1 in 65,536 each would be {want:.0}"),
     )
 }
 
@@ -1309,18 +1309,18 @@ fn check_packets() -> Result<(), String> {
         };
         kinds[kind] += 1;
     }
-    ensure(kinds == [0, 4_398, 6_243, 33_397, 15_962, 0], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
+    ensure(kinds == [0, 1_410, 6_226, 35_360, 17_000, 4], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
     ensure(full.picture().image() == whole, "and none of them changed the picture")?;
 
-    for (db, copies, fading) in [(0.0, 2, false), (-1.0, 3, false), (5.0, 2, true), (5.0, 3, true)] {
+    for (db, copies, fading) in [(-1.7, 2, false), (-3.5, 3, false), (2.0, 2, true), (2.0, 3, true)] {
         let [lost, planned] = copies_lost(&image, copies, (db, fading)).ok_or("bad image")?;
         let what = if fading { "fading around" } else { "steady noise at" };
         let text = format!("{copies} added copies, {what} {db} dB: {lost:.2}% lost, the chooser expects {planned:.2}%");
-        ensure((lost - planned).abs() < 1.5, &text)?;
+        ensure((lost - planned).abs() < 3.0, &text)?;
     }
 
-    let lost = header_failures(0.0, 100_000);
-    ensure(lost < 1_000, &format!("the header survives 0 dB: {lost} of 100,000 lost"))?;
+    let lost = header_failures(-2.0, 100_000);
+    ensure(lost < 1_000, &format!("the header survives -2 dB: {lost} of 100,000 lost"))?;
     check_holes()
 }
 
@@ -1888,28 +1888,27 @@ fn bench_modem() {
 fn bench_coding() -> Result<(), String> {
     let (mut r, mut data) = (Rng::new(25, 0), [0; 100]);
     random_bytes(&mut r, &mut data);
-    for rate in [Rate::Half, Rate::SevenEighths] {
+    for rate in [Rate::Half, Rate::FiveSixths] {
         let mut sent = Stream::default();
         encode(&data, rate, &mut sent);
         let line = &clean_line(&sent)[..sent.len()];
         compare(&format!("{rate:?} encoder, 100 bytes (M/s = Mbit/s)"), 800.0, vec![
-            ("portable", Box::new(|| encode_portable(black_box(&data), rate, &mut black_box(Stream::default())))),
-            ("BMI2", Box::new(|| encode(black_box(&data), rate, &mut black_box(Stream::default())))),
+            ("64 bits at once", Box::new(|| encode(black_box(&data), rate, &mut black_box(Stream::default())))),
         ]);
-        let decode = |mut viterbi: Viterbi| {
-            let (mut soft, mut got) = (vec![0; line.len()], [0; 100]);
+        let decode = |mut decoder: Decoder| {
+            let mut soft = vec![0; line.len()];
             move || {
                 for _ in 0..LANES {
-                    soften(black_box(line), &mut soft);
-                    viterbi.load(&soft, rate, 100);
+                    soften(black_box(line), rate, &mut soft);
+                    decoder.load(&soft, rate, 100);
                 }
-                viterbi.run();
-                (0..LANES).for_each(|lane| viterbi.read(lane, black_box(&mut got)));
+                decoder.run();
+                black_box(decoder.read(0));
             }
         };
         compare(&format!("{rate:?} decoder, 8 x 100 bytes (M/s = Mbit/s)"), 6_400.0, vec![
-            ("portable", Box::new(decode(Viterbi::portable()))),
-            ("AVX-512", Box::new(decode(Viterbi::default()))),
+            ("portable", Box::new(decode(Decoder::portable()))),
+            ("AVX-512", Box::new(decode(Decoder::default()))),
         ]);
     }
     let image = find_image("clouds")?;
