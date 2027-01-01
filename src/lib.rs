@@ -1082,22 +1082,35 @@ pub mod wave {
         false
     }
 
+    /// The uncut pulse, `x >= 0` symbols from its centre.
+    fn pulse_at(x: f64) -> f64 {
+        let ramp = 4.0 * ROLL_OFF * x;
+        if x < 1e-9 {
+            return 1.0 - ROLL_OFF + 4.0 * ROLL_OFF / PI;
+        }
+        if (ramp - 1.0).abs() < 1e-9 {
+            let (sin, cos) = (FRAC_PI_4 / ROLL_OFF).sin_cos();
+            return ROLL_OFF * FRAC_1_SQRT_2 * (1.0 + 2.0 / PI).mul_add(sin, (1.0 - 2.0 / PI) * cos);
+        }
+        let (low, high) = (PI * x * (1.0 - ROLL_OFF), PI * x * (1.0 + ROLL_OFF));
+        ramp.mul_add(high.cos(), low.sin()) / (PI * x * ramp.mul_add(-ramp, 1.0))
+    }
+
+    /// The pulse sampled `late` samples after each grid point, with unit energy.
+    #[must_use]
+    pub fn late_pulse(late: f64) -> [f64; TAPS + 1] {
+        let mut at = -f64::from(u8::try_from(TAPS / 2).unwrap_or(0)) - late;
+        let taps = [0.0; TAPS + 1].map(|_: f64| {
+            at += 1.0;
+            pulse_at((at - 1.0).abs() / 4.0)
+        });
+        let size = taps.iter().map(|t| t * t).sum::<f64>().sqrt();
+        taps.map(|t| t / size)
+    }
+
     #[must_use]
     pub fn pulse() -> [f64; TAPS] {
-        let value = |i: u8| {
-            let x = f64::from(i) / 4.0;
-            let ramp = 4.0 * ROLL_OFF * x;
-            if x == 0.0 {
-                return 1.0 - ROLL_OFF + 4.0 * ROLL_OFF / PI;
-            }
-            if (ramp - 1.0).abs() < 1e-9 {
-                let (sin, cos) = (FRAC_PI_4 / ROLL_OFF).sin_cos();
-                return ROLL_OFF * FRAC_1_SQRT_2 * (1.0 + 2.0 / PI).mul_add(sin, (1.0 - 2.0 / PI) * cos);
-            }
-            let (low, high) = (PI * x * (1.0 - ROLL_OFF), PI * x * (1.0 + ROLL_OFF));
-            ramp.mul_add(high.cos(), low.sin()) / (PI * x * ramp.mul_add(-ramp, 1.0))
-        };
-        let half: Vec<f64> = (0..=u8::MAX).take(TAPS / 2 + 1).map(value).collect();
+        let half: Vec<f64> = (0..=u8::MAX).take(TAPS / 2 + 1).map(|i| pulse_at(f64::from(i) / 4.0)).collect();
         let taps: [f64; TAPS] = core::array::from_fn(|i| half[i.abs_diff(TAPS / 2)]);
         let size = taps.iter().map(|t| t * t).sum::<f64>().sqrt();
         taps.map(|t| t / size)
@@ -3353,7 +3366,7 @@ pub mod packet {
     type Found = (u32, Header, usize);
 
     /// The signs of everything the receiver knows once it has read the header.
-    fn known(header: Header) -> [f32; PAYLOAD_AT] {
+    pub(crate) fn known(header: Header) -> [f32; PAYLOAD_AT] {
         let mut sent = Sent::default();
         write(header, &[], &mut sent);
         let bits = sent.stream.bytes();
@@ -3423,7 +3436,7 @@ pub mod packet {
             Ok(header)
         }
 
-        fn headers(&mut self, received: &[f32], starts: &[usize]) -> Vec<Result<Header, Lost>> {
+        pub(crate) fn headers(&mut self, received: &[f32], starts: &[usize]) -> Vec<Result<Header, Lost>> {
             let mut results = vec![Err(Lost::Short); starts.len()];
             for (starts, results) in starts.chunks(LANES).zip(results.chunks_mut(LANES)) {
                 for (&start, result) in starts.iter().zip(&mut *results) {
@@ -3522,6 +3535,318 @@ pub mod packet {
         pub fn receive(&mut self, received: &[f32]) -> Result<Header, Lost> {
             self.receive_all(received, &[0]).pop().unwrap_or(Err(Lost::Short))
         }
+    }
+}
+
+pub mod sync {
+    #![expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "positions stay far below 2^52, signals are f32")]
+    #![expect(clippy::cast_sign_loss, reason = "positions are never negative")]
+    #![expect(clippy::suboptimal_flops, reason = "without FMA, `mul_add` is a slow library call")]
+    use crate::coding::Stream;
+    use crate::modem::LEVEL;
+    use crate::packet::{Header, Lost, PAYLOAD_AT, PREAMBLE, Receiver, known};
+    use crate::wave::{DELAY, Matched, SAMPLES, TAPS, late_pulse};
+
+    const LANES: usize = 64;
+    /// What one step of the correlator reads.
+    const SPAN: usize = LANES + 2 * (PREAMBLE.len() - 1);
+    const BLOCK: usize = 1 << 12;
+    /// Samples from the first symbol to the last one a header needs.
+    const HEAD: usize = SAMPLES * PAYLOAD_AT / 2;
+    /// A peak has to be the highest within this many samples.
+    const NEAR: usize = 3;
+    /// White noise fits the preamble this well about once in 10,000 positions. Lower bars found no more packets,
+    /// because a weaker packet loses its header anyway.
+    const BAR: f32 = 0.138;
+
+    /// How a packet reaches the receiver.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Burst {
+        /// Where the first symbol peaks, in samples. Needs no whole number.
+        pub at: f64,
+        /// In turns.
+        pub phase: f64,
+        pub strength: f64,
+    }
+
+    /// Adds symbols `from..to` of a stream to a recording, which is silent wherever nothing is sent.
+    pub fn add_burst(recording: &mut [f32], (sent, from, to): (&Stream, usize, usize), burst: Burst) {
+        let taps = late_pulse(burst.at - burst.at.floor());
+        let (sin, cos) = (core::f64::consts::TAU * burst.phase).sin_cos();
+        let size = burst.strength * f64::from(LEVEL);
+        let bit = |i: usize| if sent.bytes()[i / 8] >> (i % 8) & 1 == 1 { -size } else { size };
+        for symbol in from..to {
+            let (real, imag) = (bit(2 * symbol), bit(2 * symbol + 1));
+            let turned = [real * cos - imag * sin, real * sin + imag * cos];
+            let first = burst.at.floor() as usize + SAMPLES * (symbol - from) + 1;
+            for (at, tap) in (first..).zip(taps) {
+                let place = (at > TAPS / 2).then(|| recording.get_mut(2 * (at - TAPS / 2 - 1)..)).flatten();
+                if let Some([a, b, ..]) = place {
+                    *a += (turned[0] * tap) as f32;
+                    *b += (turned[1] * tap) as f32;
+                }
+            }
+        }
+    }
+
+    const SIGNS: [f32; PREAMBLE.len()] = {
+        let (mut out, mut i) = ([1.0; PREAMBLE.len()], 0);
+        while i < out.len() {
+            if PREAMBLE[i] == b'1' {
+                out[i] = -1.0;
+            }
+            i += 1;
+        }
+        out
+    };
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "must inline into the target_feature copy")]
+    fn correlate_with(rail: &[f32], out: &mut [f32]) {
+        for (i, out) in out.chunks_mut(LANES).enumerate() {
+            let mut sum = [0.0; LANES];
+            let mut padded = [0.0; SPAN];
+            let rest = &rail[LANES * i..];
+            let span = rest.first_chunk().unwrap_or_else(|| {
+                padded[..rest.len()].copy_from_slice(rest);
+                &padded
+            });
+            for (k, sign) in SIGNS.iter().enumerate() {
+                let Some(view) = span[2 * k..].first_chunk::<LANES>() else { continue };
+                for (sum, value) in sum.iter_mut().zip(view) {
+                    *sum += sign * value;
+                }
+            }
+            out.copy_from_slice(&sum[..out.len()]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn correlate_fast(rail: &[f32], out: &mut [f32]) {
+        correlate_with(rail, out);
+    }
+
+    fn correlate(rail: &[f32], out: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: both features were just detected.
+            unsafe { correlate_fast(rail, out) };
+            return;
+        }
+        correlate_with(rail, out);
+    }
+
+    /// How well the preamble fits at each of the first `count` symbols: the share of the energy it explains, whatever
+    /// the phase and strength. White noise beats `x` with chance `(1 - x)^62`.
+    ///
+    /// # Panics
+    /// If the rail is shorter than `count` symbols and a preamble.
+    #[must_use]
+    pub fn fits(rail: &[f32], count: usize) -> Vec<f32> {
+        let mut sums = vec![0.0; 2 * count];
+        correlate(rail, &mut sums);
+        let power: Vec<f32> = rail.as_chunks::<2>().0[..count + SIGNS.len()].iter().map(|[a, b]| a * a + b * b).collect();
+        let mut energy = power[..SIGNS.len()].iter().map(|&p| f64::from(p)).sum::<f64>();
+        let ends = power.iter().zip(&power[SIGNS.len()..]);
+        let fit = |([real, imag], (old, new)): (&[f32; 2], (&f32, &f32))| {
+            let fit = (real * real + imag * imag) / (SIGNS.len() as f32 * energy as f32).max(1e-30);
+            energy += f64::from(*new) - f64::from(*old);
+            fit
+        };
+        sums.as_chunks().0.iter().zip(ends).map(fit).collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Peak {
+        at: usize,
+        late: f32,
+        score: f32,
+    }
+
+    /// Finds packets in a stream of samples, whatever their timing, phase and strength.
+    struct Listener {
+        filters: [Matched; SAMPLES],
+        raw: Vec<f32>,
+        /// The filtered signal, one rail for each sample phase. Entry 0 is sample `base`.
+        rails: [Vec<f32>; SAMPLES],
+        base: usize,
+        searched: usize,
+        waiting: Vec<(Peak, Header)>,
+        line: Vec<f32>,
+        starts: Vec<usize>,
+        places: Vec<f64>,
+    }
+
+    impl Listener {
+        fn new() -> Self {
+            Self {
+                filters: core::array::from_fn(|_| Matched::new()),
+                raw: Vec::new(),
+                rails: core::array::from_fn(|_| vec![0.0; 2 * NEAR]),
+                base: 0,
+                searched: SAMPLES * NEAR,
+                waiting: Vec::new(),
+                line: Vec::new(),
+                starts: Vec::new(),
+                places: Vec::new(),
+            }
+        }
+
+        const fn end(&self) -> usize {
+            self.base + SAMPLES * (self.rails[0].len() / 2)
+        }
+
+        /// `count` symbols from a peak on, interpolated to its exact time.
+        fn symbols(&self, peak: Peak, count: usize) -> Vec<f32> {
+            let (at, t) = if peak.late < 0.0 { (peak.at - 1, peak.late + 1.0) } else { (peak.at, peak.late) };
+            let weights = [-t * (t - 1.0) * (t - 2.0) / 6.0, (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0, -(t + 1.0) * t * (t - 2.0) / 2.0, (t + 1.0) * t * (t - 1.0) / 6.0];
+            let mut out = vec![0.0; 2 * count];
+            for (at, weight) in (at - 1 - self.base..).zip(weights) {
+                let rail = &self.rails[at % SAMPLES][2 * (at / SAMPLES)..][..2 * count];
+                for (out, value) in out.iter_mut().zip(rail) {
+                    *out += weight * value;
+                }
+            }
+            out
+        }
+
+        fn scores(&self, from: usize, to: usize) -> Vec<f32> {
+            let mut out = vec![0.0; to - from];
+            for (phase, at) in (from - self.base..to - self.base).take(SAMPLES).enumerate() {
+                let fits = fits(&self.rails[at % SAMPLES][2 * (at / SAMPLES)..], (to - from - phase).div_ceil(SAMPLES));
+                out[phase..].iter_mut().step_by(SAMPLES).zip(fits).for_each(|(out, fit)| *out = fit);
+            }
+            out
+        }
+
+        fn search(&mut self, receiver: &mut Receiver) {
+            let (from, to) = (self.searched, self.end().saturating_sub(HEAD + SAMPLES * NEAR));
+            if to <= from {
+                return;
+            }
+            let scores = self.scores(from - NEAR, to + NEAR);
+            self.searched = to;
+            let picked = (NEAR..scores.len() - NEAR).filter(|&i| scores[i] > BAR && scores[i - NEAR..=i + NEAR].iter().all(|&s| s <= scores[i]));
+            let peaks: Vec<Peak> = picked.map(|i| {
+                let [a, b, c] = [scores[i - 1], scores[i], scores[i + 1]].map(f32::sqrt);
+                let late = (0.5 * (a - c) / (a - 2.0 * b + c)).clamp(-0.5, 0.5);
+                Peak { at: i + from - NEAR, late: if late.is_finite() { late } else { 0.0 }, score: b }
+            }).collect();
+            let mut heads = Vec::with_capacity(peaks.len() * PAYLOAD_AT);
+            for &peak in &peaks {
+                let mut head = self.symbols(peak, PAYLOAD_AT / 2);
+                straighten(&mut head, SIGNS.map(|s| [s, s]).into_iter().flatten().collect::<Vec<_>>().into_iter());
+                heads.extend(head);
+            }
+            let starts: Vec<usize> = (0..peaks.len()).map(|i| i * PAYLOAD_AT / 2).collect();
+            for (peak, header) in peaks.into_iter().zip(receiver.headers(&heads, &starts)) {
+                let Ok(header) = header else { continue };
+                // Copies of a packet never start this close together. The second copy of a header can look like a
+                // preamble, though, and then the same packet shows up twice.
+                match self.waiting.iter_mut().find(|(old, h)| *h == header && old.at.abs_diff(peak.at) < HEAD) {
+                    Some(twin) if twin.0.score >= peak.score => {}
+                    Some(twin) => twin.0 = peak,
+                    None => self.waiting.push((peak, header)),
+                }
+            }
+        }
+
+        /// Times a peak again with every symbol a good header makes known, not only the preamble.
+        fn sharpen(&self, mut peak: Peak, signs: &[f32; PAYLOAD_AT]) -> Peak {
+            let [a, b, c] = [peak.at - 1, peak.at, peak.at + 1].map(|at| {
+                let [real, imag] = against(&self.symbols(Peak { at, ..peak }, PAYLOAD_AT / 2), signs.iter().copied());
+                real.hypot(imag)
+            });
+            let more = 0.5 * (a - c) / (a - 2.0 * b + c);
+            if more.abs() < 1.0 {
+                peak.late += more;
+                if peak.late > 0.5 {
+                    (peak.at, peak.late) = (peak.at + 1, peak.late - 1.0);
+                } else if peak.late < -0.5 {
+                    (peak.at, peak.late) = (peak.at - 1, peak.late + 1.0);
+                }
+            }
+            peak
+        }
+
+        fn collect(&mut self) {
+            let (end, searched) = (self.end(), self.searched);
+            let ready = |(peak, header): &(Peak, Header)| peak.at + SAMPLES * (header.symbols() + 2) <= end && peak.at + HEAD <= searched;
+            for (peak, header) in self.waiting.extract_if(.., |one| ready(one)).collect::<Vec<_>>() {
+                let signs = known(header);
+                let peak = self.sharpen(peak, &signs);
+                let mut all = self.symbols(peak, header.symbols());
+                straighten(&mut all, signs.into_iter());
+                // The preamble's phase is a few degrees off. The payload's own signs, right or not, pull it closer.
+                let [real, imag] = against(&all, signs.into_iter().chain(all[PAYLOAD_AT..].iter().map(|v| v.signum())));
+                let size = real.hypot(imag).max(1e-30);
+                turn(&mut all, [real / size, imag / size]);
+                self.starts.push(self.line.len() / 2);
+                self.places.push(peak.at as f64 + f64::from(peak.late) - (SAMPLES * (DELAY / 2 + NEAR)) as f64);
+                self.line.extend(all);
+            }
+            let oldest = self.waiting.iter().map(|w| w.0.at).fold(self.searched, usize::min);
+            let drop = (oldest - self.base) / SAMPLES - NEAR.min((oldest - self.base) / SAMPLES);
+            self.base += SAMPLES * drop;
+            for rail in &mut self.rails {
+                rail.drain(..2 * drop);
+            }
+        }
+
+        fn hear(&mut self, samples: &[f32], receiver: &mut Receiver) {
+            for part in samples.as_chunks::<2>().0.as_flattened().chunks(2 * BLOCK) {
+                self.raw.extend(part.iter().map(|v| if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 }));
+                let whole = (self.raw.len() / 2).saturating_sub(SAMPLES - 1) / SAMPLES;
+                for (phase, (filter, rail)) in self.filters.iter_mut().zip(&mut self.rails).enumerate() {
+                    let old = rail.len();
+                    rail.resize(old + 2 * whole, 0.0);
+                    filter.receive(&self.raw[2 * phase..][..2 * SAMPLES * whole], &mut rail[old..]);
+                }
+                self.raw.drain(..2 * SAMPLES * whole);
+                self.search(receiver);
+                self.collect();
+            }
+        }
+
+        /// Hears what is still inside the filters when the recording ends.
+        fn finish(&mut self, receiver: &mut Receiver) {
+            self.hear(&[0.0; 2 * (TAPS + SAMPLES * (NEAR + 2))], receiver);
+            self.hear(&[0.0; 4 * HEAD], receiver);
+        }
+    }
+
+    /// How far the symbols lie along the known signs, and at a right angle to them.
+    fn against(symbols: &[f32], mut signs: impl Iterator<Item = f32>) -> [f32; 2] {
+        let mut sum = [0.0; 2];
+        for [a, b] in symbols.as_chunks::<2>().0 {
+            let (Some(x), Some(y)) = (signs.next(), signs.next()) else { break };
+            sum = [sum[0] + a * x + b * y, sum[1] + b * x - a * y];
+        }
+        sum
+    }
+
+    fn turn(symbols: &mut [f32], [real, imag]: [f32; 2]) {
+        for [a, b] in symbols.as_chunks_mut::<2>().0 {
+            (*a, *b) = (*a * real + *b * imag, *b * real - *a * imag);
+        }
+    }
+
+    /// Divides by the strength and phase measured on the symbols whose signs are known.
+    fn straighten(symbols: &mut [f32], signs: impl ExactSizeIterator<Item = f32>) {
+        let count = signs.len().min(symbols.len()) as f32 * LEVEL;
+        let [real, imag] = against(symbols, signs);
+        let size = (real * real + imag * imag) / count;
+        turn(symbols, [real / size, imag / size]);
+    }
+
+    /// Receives a whole recording. Returns where each packet was found, in samples, and what became of it.
+    pub fn listen(receiver: &mut Receiver, recording: &[f32]) -> Vec<(f64, Result<Header, Lost>)> {
+        let mut listener = Listener::new();
+        listener.hear(recording, receiver);
+        listener.finish(receiver);
+        let results = receiver.receive_all(&listener.line, &listener.starts);
+        listener.places.into_iter().zip(results).collect()
     }
 }
 

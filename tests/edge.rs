@@ -7,9 +7,10 @@ use haar_modem::image::{Image, PATTERNS, Pattern, synthetic};
 use haar_modem::modem::{
     BLOCK_BITS, JOB_BITS, LEVEL, Link, add_noise, count_errors, demodulate, modulate, noise_level, tail_probability,
 };
-use haar_modem::packet::{Code, HEADER_AT, Header, Lost, PAYLOAD_AT, Plan, Receiver, send};
+use haar_modem::packet::{Code, HEADER_AT, Header, Lost, PAYLOAD_AT, PREAMBLE, Plan, Receiver, send};
 use haar_modem::rng::{BLOCK, Noise, Rng, normal};
 use haar_modem::sha256::{Sha256, hex};
+use haar_modem::sync::{Burst, add_burst, fits, listen};
 use haar_modem::wave::{DELAY, Matched, SAMPLES, Shaper, TAPS, pulse};
 use haar_modem::zip::members;
 use std::fs;
@@ -863,6 +864,73 @@ fn copies_add_up_and_one_good_copy_is_always_enough() {
     let starts = [starts[0], clean.len() / 2, starts[1]];
     let got = Receiver::new(width, height, 0).unwrap().receive_all(&both, &starts);
     assert_eq!(got, [Ok(header), Ok(other.frames[0].1), Ok(header)], "different headers are never added up");
+}
+
+#[test]
+#[expect(clippy::suboptimal_flops, reason = "plain formulas read better")]
+fn listener_finds_packets_at_any_time_and_phase_and_ignores_the_rest() {
+    let image = synthetic(PATTERNS[7].1, 32, 9).unwrap();
+    let plan = Plan { tiles: [1, 1, 0], codes: [[Code::once(Rate::ThreeQuarters); 4]; 3], steps: [9; 3] };
+    let sent = send(&image, 0, &plan).unwrap();
+    let (all, first) = (sent.stream.len() / 2, sent.frames[0].1.symbols());
+    let want: Vec<_> = sent.frames.iter().map(|&(at, h)| (at, Ok(h))).collect();
+    let hear = |recording: &[f32]| listen(&mut Receiver::new(32, 9, 0).unwrap(), recording);
+    let (steps, room) = (if cfg!(miri) { 1 } else { 40 }, 2 * (4 * all + 200));
+    for i in 0..steps {
+        let i = f64::from(i);
+        let burst = Burst { at: 40.0 + i / 8.0 + i / 999.0, phase: i * 0.13, strength: 10f64.powf(i / 8.0 - 2.0) };
+        let mut recording = vec![0.0; room];
+        add_burst(&mut recording, (&sent.stream, 0, all), burst);
+        let got = hear(&recording);
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), want.iter().map(|w| w.1).collect::<Vec<_>>(), "{burst:?}");
+        for ((at, _), (start, _)) in got.iter().zip(&want) {
+            assert!((at - burst.at - f64::from(u32::try_from(4 * start).unwrap())).abs() < 0.01, "{burst:?}: {at}");
+        }
+    }
+    if cfg!(miri) {
+        return;
+    }
+    let usual = Burst { at: 300.0, phase: 0.1, strength: 1.0 };
+    let mut recording = vec![0.0; room + 2_000];
+    add_burst(&mut recording, (&sent.stream, 0, all), usual);
+    for cut in [2 * 4 * 62, 2 * (300 + 4 * 30), 2 * (300 + 4 * first) - 200] {
+        let late = hear(&recording[cut..]);
+        assert_eq!(late.len(), if cut < 600 { 2 } else { 1 }, "the start is missing from {cut}");
+        assert_eq!(late.last().unwrap().1, want[1].1);
+    }
+    assert_eq!(hear(&recording[..2 * (300 + 4 * first + 200)]).len(), 1, "the second packet is cut off");
+    add_burst(&mut recording, (&sent.stream, 0, 63), Burst { at: 48.0, ..usual });
+    assert_eq!(hear(&recording).len(), 2, "a lone preamble right before a packet hides nothing");
+    add_burst(&mut recording, (&sent.stream, 0, first), Burst { at: 642.0, phase: 0.4, strength: 5.0 });
+    assert!(hear(&recording).contains(&(hear(&recording)[0].0, want[0].1)), "the louder of two colliding packets survives");
+    for (value, size) in [(0.0, 0), (1.0, 1), (0.5, 126), (0.0, 9_000), (f32::NAN, 9_000), (f32::INFINITY, 9_001), (f32::MAX, 9_000), (1.0, 9_000)] {
+        assert_eq!(hear(&vec![value; size]), []);
+    }
+    for broken in [f32::NAN, f32::NEG_INFINITY, f32::MAX] {
+        let mut hurt = vec![0.0; room + 2_000];
+        add_burst(&mut hurt, (&sent.stream, 0, all), usual);
+        hurt[..400].fill(broken);
+        assert_eq!(hear(&hurt).len(), 2, "{broken} just before a packet is forgotten in time");
+    }
+    let flat = Image::new(64, 64, vec![9; 4096]).unwrap();
+    let sent = send(&flat, 14, &Plan { tiles: [4, 4, 0], steps: [5; 3], ..plan }).unwrap();
+    let mut recording = vec![0.0; 4 * sent.stream.len() + 2_000];
+    add_burst(&mut recording, (&sent.stream, 0, sent.stream.len() / 2), usual);
+    let heard = listen(&mut Receiver::new(64, 64, 14).unwrap(), &recording);
+    assert_eq!(heard.len(), sent.frames.len(), "the second copy of a header is not another packet");
+    assert!(fits(&[0.0; 200], 5).iter().all(|&fit| fit == 0.0));
+    let (mut r, mut noise) = (Rng::new(4, 4), vec![0.0; 2 * (70 + 63)]);
+    noise.fill_with(|| normal(u32::try_from(r.next() >> 32).unwrap()));
+    for (at, fit) in fits(&noise, 70).into_iter().enumerate() {
+        let (mut sum, mut energy) = ([0.0; 2], 0.0);
+        for (pair, bit) in noise[2 * at..].as_chunks::<2>().0.iter().zip(PREAMBLE) {
+            let sign = if *bit == b'1' { -1.0 } else { 1.0 };
+            sum = [sum[0] + sign * pair[0], sum[1] + sign * pair[1]];
+            energy += pair[0] * pair[0] + pair[1] * pair[1];
+        }
+        let want = (sum[0] * sum[0] + sum[1] * sum[1]) / (63.0 * energy);
+        assert!((fit - want).abs() < 1e-5, "position {at} of a rail with nothing to spare");
+    }
 }
 
 #[test]

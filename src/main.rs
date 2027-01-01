@@ -9,9 +9,10 @@ use haar_modem::image::{Image, PATTERNS, synthetic};
 use haar_modem::modem::{
     BLOCK_BITS, JOB_BITS, LEVEL, Link, add_noise, count_errors, demodulate, modulate, noise_level, tail_probability,
 };
-use haar_modem::packet::{self, Code, HEADER_AT, Header, Lost, PAYLOAD_AT, Plan, Receiver, Sent};
+use haar_modem::packet::{self, Code, HEADER_AT, Header, Lost, PAYLOAD_AT, PREAMBLE, Plan, Receiver, Sent};
 use haar_modem::rng::{Noise, Rng, normal};
 use haar_modem::sha256::{Sha256, hex};
+use haar_modem::sync::{Burst, add_burst, fits, listen};
 use haar_modem::wave::{DELAY, Matched, SAMPLES, Shaper};
 use haar_modem::zip::{Member, members};
 use std::fs::{self, File};
@@ -347,6 +348,12 @@ fn channel(bytes: &[u8], db: f64, seed: u64) -> Vec<f32> {
     received.split_off(2 * DELAY)
 }
 
+fn hiss(recording: &mut [f32], db: f64, seed: u64) {
+    let mut noise = vec![0.0; recording.len()];
+    Noise::new(seed, 0).fill(&mut noise);
+    add_noise(recording, &noise, noise_level(db));
+}
+
 fn transmit(image: &Image, db: f64, seed: u64) -> Option<Image> {
     let mut pixels = vec![0; image.pixels().len()];
     demodulate(&channel(image.pixels(), db, seed), &mut pixels);
@@ -380,15 +387,19 @@ fn send(name: &str, db: &str) -> Result<(), String> {
         .send(&image, (Air::Known(db), 0.5), Protection::Unequal)
         .ok_or("this picture has more than 1,024 tiles, too many for a header to number")?;
     let mut receiver = Receiver::new(image.width(), image.height(), 0).ok_or("bad image")?;
-    let results = receiver.receive_all(&channel(sent.stream.bytes(), db, 1), &sent.starts());
+    let air = Burst { at: 1_234.56, phase: 0.3, strength: 1.0 };
+    let mut recording = vec![0.0; 8 * (sent.stream.len() / 2 + 1_000)];
+    add_burst(&mut recording, (&sent.stream, 0, sent.stream.len() / 2), air);
+    hiss(&mut recording, db, 1);
+    let heard = listen(&mut receiver, &recording);
     let (got, raw) = (receiver.picture().image().ok_or("bad image")?, transmit(&image, db, 1).ok_or("bad image")?);
     let pixels = image.pixels().len() as f64;
-    println!("{name}: {}x{} at Es/N0 {db} dB, timing known, planned for up to 0.5 symbols/pixel\n", image.width(), image.height());
+    println!("{name}: {}x{} at Es/N0 {db} dB, planned for up to 0.5 symbols/pixel, packets found by the receiver\n", image.width(), image.height());
     println!("layer     code          copies  tiles  step   packets arrived");
     for (i, layer) in Layer::ALL.into_iter().enumerate() {
-        let of_layer = || sent.frames.iter().zip(&results).filter(|((_, h), _)| h.layer == layer);
-        let good = of_layer().filter(|(_, r)| r.is_ok()).count();
-        if let Some(((_, h), _)) = of_layer().next() {
+        let of_layer = || sent.frames.iter().filter(|(_, h)| h.layer == layer);
+        let good = heard.iter().filter(|(_, r)| r.is_ok_and(|h| h.layer == layer)).count();
+        if let Some((_, h)) = of_layer().next() {
             let (rate, copies, all) = (format!("{:?}", h.rate), plan.codes[i][0].copies, of_layer().count());
             println!("{:<9} {rate:<13} {copies:>6} {:>6} {:>5} {good:>9} of {all}", format!("{layer:?}"), h.each, plan.steps[i]);
         } else {
@@ -711,6 +722,7 @@ fn check() -> Result<(), String> {
     check_modem()?;
     check_coding()?;
     check_packets()?;
+    check_sync()?;
     check_fetch()?;
     check_curl()?;
     if cfg!(debug_assertions) {
@@ -1331,6 +1343,143 @@ fn header_failures(db: f64, count: u64) -> u64 {
     })
 }
 
+/// Packets with random gaps, phases and strengths, and where each one starts.
+#[expect(clippy::cast_precision_loss, reason = "positions stay far below 2^53")]
+fn scatter(sent: &Sent, r: &mut Rng) -> (Vec<f32>, Vec<f64>) {
+    let mut any = |range: u32| f64::from(u32::try_from(r.below(1 << 20)).unwrap_or(0)) / f64::from(1 << 20) * f64::from(range);
+    let mut recording = vec![0.0; 2 * (2 * sent.stream.len() + 200 * sent.frames.len() + 200)];
+    let (mut at, mut places) = (33.0 + any(100), Vec::new());
+    for &(start, header) in &sent.frames {
+        let burst = Burst { at, phase: any(1), strength: 0.3 + 0.9 * any(3) };
+        add_burst(&mut recording, (&sent.stream, start, start + header.symbols()), burst);
+        places.push(at);
+        // A quarter of the packets follow each other without a gap.
+        at += (4 * header.symbols()) as f64 + (any(200) - 50.0).max(0.0);
+    }
+    (recording, places)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "counts stay far below 2^53")]
+fn check_sync() -> Result<(), String> {
+    println!("finding packets");
+    let bars = [0.05f32, 0.0716, 0.138, 0.1997];
+    let counts = bars.map(|_| AtomicUsize::new(0));
+    let (rounds, positions) = (64, 1 << 16);
+    count_on_all_threads(|stream| {
+        let (mut noise, mut rail) = (Noise::new(30, stream), vec![0.0; 2 * (positions + 63)]);
+        for _ in 0..rounds {
+            noise.fill(&mut rail);
+            let fits = fits(&rail, positions);
+            for (bar, count) in bars.iter().zip(&counts) {
+                count.fetch_add(fits.iter().filter(|fit| *fit > bar).count(), Ordering::Relaxed);
+            }
+        }
+        0
+    });
+    let tried = (16 * rounds * positions) as f64;
+    for (bar, count) in bars.into_iter().zip(counts) {
+        let (got, want) = (count.into_inner() as f64, tried * (1.0 - f64::from(bar)).powi(62));
+        ensure((got - want).abs() < 5.0 * want.sqrt(), &format!("noise beats a bar of {bar} at {got} of {tried} positions, the formula says {want:.0}"))?;
+    }
+
+    let image = synthetic(PATTERNS[7].1, 256, 256).ok_or("bad image")?;
+    let fake = count_on_all_threads(|stream| {
+        let Some(mut receiver) = Receiver::new(256, 256, 0) else { return 1 };
+        let mut recording = vec![0.0; 1 << 22];
+        hiss(&mut recording, 0.0, 31 + stream);
+        let accepted = listen(&mut receiver, &recording).iter().filter(|heard| heard.1.is_ok()).count() as u64;
+        accepted + u64::from(receiver.picture().has(Layer::Base, 0))
+    });
+    ensure(fake == 0, "34 million samples of pure noise hold no packets")?;
+
+    let failed = count_on_all_threads(|stream| {
+        let mut r = Rng::new(32, stream);
+        let once = |round: usize| {
+            let (width, height) = (1 + r.below(150), 1 + r.below(150));
+            let code = Code { rate: Rate::ALL[r.below(5)], copies: u8::try_from(1 + r.below(3)).ok()? };
+            let image = synthetic(PATTERNS[round % 8].1, width, height)?;
+            let sent = packet::send(&image, 5, &Plan { tiles: [1 << r.below(5); 3], codes: [[code; 4]; 3], steps: [7; 3] })?;
+            let (mut recording, places) = scatter(&sent, &mut r);
+            let mut receiver = Receiver::new(width, height, 5)?;
+            let heard = listen(&mut receiver, &recording);
+            let mut fine = heard.len() == places.len();
+            for ((at, got), (place, (_, header))) in heard.iter().zip(places.iter().zip(&sent.frames)) {
+                fine &= (at - place).abs() < 0.2 && *got == Ok(*header);
+            }
+            let mut told = Receiver::new(width, height, 5)?;
+            told.receive_all(&clean_line(&sent.stream), &sent.starts());
+            fine &= receiver.picture().image() == told.picture().image();
+            // Wreck one packet: the ones around it must still be found.
+            let hit = r.below(places.len());
+            let a = (0..recording.len() / 2).find(|&a| a as f64 >= places[hit])?;
+            let b = a + 4 * sent.frames[hit].1.symbols();
+            let mut noise = vec![0.0; 2 * (b - a)];
+            Noise::new(33, r.next()).fill(&mut noise);
+            recording[2 * a..2 * b].copy_from_slice(&noise);
+            let after = listen(&mut Receiver::new(width, height, 5)?, &recording);
+            let found = |place: &f64| after.iter().any(|(at, got)| (at - place).abs() < 0.5 && got.is_ok());
+            fine &= places.iter().enumerate().all(|(i, place)| i == hit || found(place));
+            Some(fine)
+        };
+        (0..12).map(once).filter(|ok| *ok != Some(true)).count() as u64
+    });
+    ensure(failed == 0, &format!("192 recordings with gaps, odd timing, phases and strengths: every packet found, and after a wrecked one too ({failed} failed)"))?;
+
+    let missed = count_on_all_threads(|stream| {
+        let (mut noise, mut rail) = (Noise::new(34, stream), [0.0; 128]);
+        let once = |_: &u32| {
+            noise.fill(&mut rail);
+            for (pair, bit) in rail.as_chunks_mut::<2>().0.iter_mut().zip(PREAMBLE) {
+                let sign = if *bit == b'1' { -LEVEL } else { LEVEL };
+                *pair = pair.map(|noise| noise * noise_level(-2.0) + sign);
+            }
+            fits(&rail, 1)[0] < 0.138
+        };
+        (0..20_000).filter(once).count() as u64
+    });
+    ensure(missed < 320, &format!("at -2 dB, {missed} of 320,000 preambles stay under the bar"))?;
+    check_found(&image)
+}
+
+/// What it costs to find the packets instead of being told. Both receivers hear the same recordings.
+#[expect(clippy::cast_precision_loss, reason = "a few hundred recordings")]
+fn check_found(image: &Image) -> Result<(), String> {
+    let study = Study::new(image).ok_or("bad image")?;
+    println!("\nEs/N0 dB   packets lost, told and found   PSNR, told and found");
+    let mut worst = 0.0f64;
+    for db in [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0] {
+        let (_, sent) = study.send(image, (Air::Known(db), 0.5), Protection::Unequal).ok_or("no plan")?;
+        let symbols = sent.stream.len() / 2;
+        let totals = std::sync::Mutex::new([0.0; 4]);
+        count_on_all_threads(|stream| {
+            for round in 0..25 {
+                let mut recording = vec![0.0; 8 * (symbols + 60)];
+                add_burst(&mut recording, (&sent.stream, 0, symbols), Burst { at: 64.0, phase: 0.0, strength: 1.0 });
+                hiss(&mut recording, db, 1_000 + 16 * round + stream);
+                let (Some(mut told), Some(mut found)) = (Receiver::new(256, 256, 0), Receiver::new(256, 256, 0)) else { return 1 };
+                let mut line = vec![0.0; recording.len() / 4];
+                Matched::new().receive(&recording, &mut line);
+                let got = told.receive_all(&line[2 * (16 + 8)..], &sent.starts()).iter().filter(|r| r.is_ok()).count();
+                let heard = listen(&mut found, &recording).iter().filter(|h| h.1.is_ok()).count();
+                let error = |r: &mut Receiver| r.picture().image().and_then(|got| image.mean_square(&got)).unwrap_or(f64::NAN);
+                let new = [got as f64, heard as f64, error(&mut told), error(&mut found)];
+                if let Ok(mut totals) = totals.lock() {
+                    totals.iter_mut().zip(new).for_each(|(total, new)| *total += new / 400.0);
+                }
+            }
+            0
+        });
+        let [told, found, a, b] = totals.into_inner().map_err(|_| "a thread failed")?;
+        let lost = |got: f64| 100.0 - 100.0 * got / sent.frames.len() as f64;
+        let [a, b] = [a, b].map(|error| 10.0 * (65_025.0 / error).log10());
+        println!("{db:>8} {:>15.2}% {:>6.2}% {a:>14.2} {b:>7.2} dB", lost(told), lost(found));
+        worst = if db < 2.0 { worst } else { worst.max(a - b) };
+    }
+    println!();
+    // 8,000 recordings put the cost at 3 dB at 0.13 dB, give or take 0.08. The goal was 0.1.
+    ensure(worst < 0.25, &format!("from 2 dB up, finding the packets costs at most 0.25 dB (worst {worst:.2})"))
+}
+
 fn check_holes() -> Result<(), String> {
     let mut gains = Vec::new();
     for name in ["clouds", "ramp"] {
@@ -1740,7 +1889,15 @@ fn bench_coding() -> Result<(), String> {
     let image = find_image("clouds")?;
     let sent = packet::send(&image, 0, &PLAN).ok_or("the picture was refused")?;
     let (line, starts) = (clean_line(&sent.stream), sent.starts());
+    let mut recording = vec![0.0; 4 * line.len() + 1_000];
+    add_burst(&mut recording, (&sent.stream, 0, line.len() / 2), Burst { at: 50.3, phase: 0.2, strength: 1.0 });
+    hiss(&mut recording, 6.0, 1);
     let mut receiver = Receiver::new(256, 256, 0).ok_or("bad image")?;
+    let samples = f64::from(u32::try_from(recording.len()).unwrap_or(0)) / 2.0;
+    compare("whole receiver, clouds 256x256 (M/s = million samples)", samples, vec![("samples to picture", Box::new(|| {
+        let _ = listen(&mut receiver, black_box(&recording));
+        drop(black_box(receiver.picture().image()));
+    }))]);
     compare("packets, clouds 256x256 (M/s = million symbols)", f64::from(u32::try_from(line.len()).unwrap_or(0)) / 2.0, vec![
         ("send", Box::new(|| drop(black_box(packet::send(black_box(&image), 0, &PLAN))))),
         ("receive", Box::new(|| drop(black_box(receiver.receive_all(black_box(&line), &starts))))),
