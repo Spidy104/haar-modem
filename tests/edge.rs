@@ -644,7 +644,7 @@ fn codec_handles_packets_with_no_tiles() {
         bytes.clear();
         let nothing = Packet { layer, step: 0, tiles: &[] };
         sender.pack(&nothing, &mut bytes).unwrap();
-        assert_eq!(bytes, [if layer == Layer::Base { 2 } else { 1 }]);
+        assert_eq!(bytes, [if layer == Layer::Base { 4 } else { 2 }]);
         Picture::blank(32, 32).unwrap().unpack(&nothing, &bytes).unwrap();
     }
 }
@@ -687,7 +687,7 @@ fn codec_output_never_changes_on_either_path() {
             }
             all += &hash.finish();
         }
-        assert_eq!(hex(all.as_bytes()), "6867cc653c0e873cafb6c222adac2619a9149bf830d861e7785b7a5fbb95c43f");
+        assert_eq!(hex(all.as_bytes()), "01010c9eb30b2c8d8505ffbe24cb5b7927794614f1eaabc783ff153519367a81");
     }
 }
 

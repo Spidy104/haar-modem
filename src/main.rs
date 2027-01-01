@@ -1,7 +1,7 @@
 #![expect(clippy::suboptimal_flops, reason = "checks and baselines read better as plain formulas")]
 
 use haar_modem::choose::{self, Air, Protection, Study};
-use haar_modem::codec::{Counts, Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, TILE, TRAINED, Tables};
+use haar_modem::codec::{Layer, Packet, Picture, STEPS, SYMBOLS, Sender, TABLES, TABLE_SETS, TILE, TRAINED, Tables};
 use haar_modem::coding::{Decoder, LANES, Rate, Stream, crc16, encode, soften};
 use haar_modem::fetch::{self, Batch, Error, Failure, Item, Job, Outcome};
 use haar_modem::flate::{adler32, crc32, crc32_portable, inflate};
@@ -116,8 +116,8 @@ const PIXELS: [(&str, &str); 4] = [
 ];
 
 const CODEC: [(&str, &str); 2] = [
-    ("sipi", "1fe046c40c418e4edb1b1504b03a9a6acb70939abed2576e704126e13bdb8f48"),
-    ("rawzor", "7ef8ef5ef460fb5bac1d1c2e75ea70a3750181fbbb81ad25e3e16e2a14c0d3f8"),
+    ("sipi", "4e7fdd7feeca393717a107c95a310f4099084af209eeef8fd3be506060c89e7e"),
+    ("rawzor", "04b5707823338d1c780d78db639c33841ee8f12bd698be371fbbdada797157d1"),
 ];
 
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/out.png");
@@ -664,30 +664,32 @@ fn check_training() -> Result<(), String> {
         println!("  skip rawzor is not downloaded, so the entropy tables cannot be relearned");
         return Ok(());
     };
-    let count = |image: &Image| {
-        let mut counts: Counts = [[1; SYMBOLS]; TABLES];
-        for step in [3, 5, 7, 9] {
-            if let Some(mut sender) = Sender::new(image) {
-                for (layer, each) in GROUPS {
-                    drop(compress(&mut sender, layer, each, step));
-                }
-                sender.count(&mut counts);
-            }
-        }
-        counts
-    };
-    let counts = images.iter().map(count).fold([[0; SYMBOLS]; TABLES], |mut sum: Counts, counts| {
-        sum.iter_mut().flatten().zip(counts.iter().flatten()).for_each(|(a, b)| *a += b);
-        sum
+    // Every picture and step weighs the same, whatever its size.
+    let mut counts = vec![[[1; SYMBOLS]; TABLES]; TABLE_SETS];
+    let each = haar_modem::choose::on_all_cores(6 * images.len(), |job| {
+        let mut sender = Sender::new(&images[job / 6])?;
+        sender.counts = Some(vec![[[0; SYMBOLS]; TABLES]; TABLE_SETS]);
+        let step = 3 + 2 * u8::try_from(job % 6).ok()?;
+        let bytes: usize = GROUPS.iter().flat_map(|&(layer, each)| compress(&mut sender, layer, each, step)).map(|(_, bytes)| bytes.len()).sum();
+        Some((bytes as u64, sender.counts?))
     });
-    let sizes = Tables::sizes(&counts);
-    let bits = |tables: &Tables| {
+    for (bytes, each) in each.into_iter().flatten() {
+        counts.iter_mut().flatten().flatten().zip(each.iter().flatten().flatten()).for_each(|(sum, n)| *sum += (n << 30) / bytes);
+    }
+    // Both sets share the tables for the mean.
+    for row in TABLES - 12..TABLES {
+        let both = core::array::from_fn(|i| counts[0][row][i] + counts[1][row][i]);
+        (counts[0][row], counts[1][row]) = (both, both);
+    }
+    let sizes: Vec<_> = counts.iter().map(Tables::sizes).collect();
+    let bits = |set: usize, shares: &[[u16; SYMBOLS]; TABLES]| {
         let bits = |(&n, &share): (&u64, &u16)| n as f64 * (12.0 - f64::from(share).log2());
-        counts.iter().flatten().zip(tables.shares().iter().flatten()).map(bits).sum::<f64>()
+        counts[set].iter().flatten().zip(shares.iter().flatten()).map(bits).sum::<f64>()
     };
-    let gain = 100.0 * (1.0 - bits(&Tables::new(&sizes)) / bits(&TRAINED));
+    let (new, old): (f64, f64) = (0..TABLE_SETS).map(|set| (bits(set, &sizes[set]), bits(set, &TRAINED[set].shares()))).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let gain = 100.0 * (1.0 - new / old);
     if gain > 0.1 {
-        for row in sizes {
+        for row in sizes.iter().flatten() {
             println!("        {row:?},");
         }
     }
@@ -1329,7 +1331,7 @@ fn check_packets() -> Result<(), String> {
         };
         kinds[kind] += 1;
     }
-    ensure(kinds == [0, 1_533, 6_306, 35_230, 16_925, 6], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
+    ensure(kinds == [0, 1_512, 6_342, 35_215, 16_925, 6], &format!("60,000 wrecked packets as wrong, fine, short, bad header, bad payload, other: {kinds:?}"))?;
     ensure(full.picture().image() == whole, "and none of them changed the picture")?;
 
     for (db, copies, fading) in [(-1.7, 2, false), (-3.5, 3, false), (2.0, 2, true), (2.0, 3, true)] {
