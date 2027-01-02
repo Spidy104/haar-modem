@@ -58,6 +58,8 @@ On photos it had never seen, its files were about 43% smaller than JPEG's at equ
 
 The big idea was to protect the blurry preview harder than the detail. It helps when the signal fades in and out. In steady static it does roughly nothing. We checked. A lot.
 
+**Protecting the preview more gains about 0.3 to 0.5 dB under simulated fading on 65 photos it wasn't tuned on, and almost nothing in steady noise.**
+
 The receiver finds every packet by itself in that test. It used to be told where they were, until a sharp-eyed reviewer called it out. Fair. The result survived.
 
 ## Fine print
