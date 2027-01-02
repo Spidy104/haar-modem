@@ -131,6 +131,7 @@ const USAGE: &str = "haar-modem <command>
                         an image is a file or a name such as bridge, 5.1.12 or kodim05
                         the result is saved to data/out.png
   send <set>            test equal against unequal protection on all of sipi, rawzor, kodak or clic
+                        the receiver has to find every packet, so large sets take minutes
   check                 every bulk check, the error-rate table, then the benchmarks";
 
 fn main() -> ExitCode {
@@ -423,27 +424,52 @@ fn send(name: &str, db: &str) -> Result<(), String> {
     save(&side_by_side(&[&image, &got, &raw]).ok_or("too large to show")?, "original, packets, raw pixels")
 }
 
-/// The mean square error over many deliveries, with lost tiles patched from their neighbours and with gray ones.
-/// Then the share of tiles that arrive without each layer. Every plan hears the same noise and fades.
-#[expect(clippy::cast_precision_loss, reason = "32 random bits fit")]
-fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, Range<u32>)) -> Option<[f64; 5]> {
-    let (clean, starts) = (clean_line(&sent.stream), sent.starts());
-    let mut hiss = vec![0.0; clean.len()];
-    let (mut total, count) = ([0.0; 5], f64::from(seeds.end - seeds.start));
-    for seed in seeds {
-        let (mut line, mut fades) = (clean.clone(), Rng::new(101, seed.into()));
-        Noise::new(100, seed.into()).fill(&mut hiss);
-        for (at, header) in &sent.frames {
-            let part = 2 * at..2 * (at + header.symbols());
-            let db = match air {
-                Air::Known(db) => db,
-                Air::Fading(db) => db + 10.0 * (-((fades.below(1 << 32) as f64 + 0.5) / 2f64.powi(32)).ln()).log10(),
-                Air::Unsure(all) => all[seed as usize % all.len()],
-            };
-            add_noise(&mut line[part.clone()], &hiss[part], noise_level(db));
+/// Every packet as a waveform of its own, `late` samples behind the grid, so that each can get its own strength and phase.
+fn waves(sent: &Sent, late: f64) -> Vec<Vec<f32>> {
+    let wave = |&(at, header): &(usize, Header)| {
+        let mut wave = vec![0.0; 2 * (SAMPLES * header.symbols() + 80)];
+        add_burst(&mut wave, (&sent.stream, at, at + header.symbols()), Burst { at: 40.0 + late, phase: 0.0, strength: 1.0 });
+        wave
+    };
+    sent.frames.iter().map(wave).collect()
+}
+
+/// What the air makes of packets whose first symbol is at sample 64: each gets its own phase and, if the air fades, its own
+/// strength, all under noise. Also returns what each packet was multiplied by, which only a reference receiver may look at.
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "32 random bits fit, and signals are f32")]
+fn fly(sent: &Sent, waves: &[Vec<f32>], (air, seed): (Air<'_>, u32)) -> (Vec<f32>, Vec<[f32; 2]>) {
+    let mut any = Rng::new(111, seed.into());
+    let mut any = || (any.below(1 << 32) as f64 + 0.5) / 2f64.powi(32);
+    let mut recording = vec![0.0; 8 * (sent.stream.len() / 2 + 60)];
+    let mut gains = Vec::with_capacity(waves.len());
+    for ((at, _), wave) in sent.frames.iter().zip(waves) {
+        let ((sin, cos), fade) = ((std::f64::consts::TAU * any()).sin_cos(), (-any().ln()).sqrt());
+        let strength = if matches!(air, Air::Fading(_)) { fade } else { 1.0 };
+        let [real, imag] = [cos * strength, sin * strength].map(|gain| gain as f32);
+        for (out, [a, b]) in recording[2 * (24 + SAMPLES * at)..].as_chunks_mut::<2>().0.iter_mut().zip(wave.as_chunks::<2>().0) {
+            *out = [out[0] + a * real - b * imag, out[1] + a * imag + b * real];
         }
+        gains.push([real, imag]);
+    }
+    let db = match air {
+        Air::Known(db) | Air::Fading(db) => db,
+        Air::Unsure(all) => all[seed as usize % all.len()],
+    };
+    hiss(&mut recording, db, 110 << 32 | u64::from(seed));
+    (recording, gains)
+}
+
+/// The mean square error over many deliveries, with lost tiles patched from their neighbours and with gray ones.
+/// Then the share of tiles that arrive without each layer. Every plan hears the same noise and fades. The receiver gets
+/// the recording and nothing else, so it has to find the packets.
+#[expect(clippy::cast_precision_loss, reason = "a few thousand tiles")]
+fn deliver(image: &Image, sent: &Sent, (air, seeds): (Air<'_>, Range<u32>)) -> Option<[f64; 5]> {
+    let (mut total, count) = ([0.0; 5], f64::from(seeds.end - seeds.start));
+    let waves = waves(sent, 0.37);
+    for seed in seeds {
+        let (recording, _) = fly(sent, &waves, (air, seed));
         let mut receiver = Receiver::new(image.width(), image.height(), 0)?;
-        receiver.receive_all(&line, &starts);
+        listen(&mut receiver, &recording);
         let tiles = receiver.picture().tiles();
         let missing = Layer::ALL.map(|layer| (0..tiles).filter(|&tile| !receiver.picture().has(layer, tile)).count() as f64 / tiles as f64);
         let [patched, gray] = [true, false].map(|patch| {
@@ -1492,30 +1518,38 @@ fn check_sync() -> Result<(), String> {
     check_found(&image)
 }
 
-/// What it costs to find the packets instead of being told. Both receivers hear the same recordings.
-#[expect(clippy::cast_precision_loss, reason = "a few hundred recordings")]
+/// What it costs to find the packets instead of being told where they are, with which phase and how strong.
+/// Both receivers hear the same recordings.
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "a few thousand recordings, and signals are f32")]
 fn check_found(image: &Image) -> Result<(), String> {
     let study = Study::new(image).ok_or("bad image")?;
-    println!("\nEs/N0 dB   packets lost, told and found   PSNR, told and found");
-    let mut worst = 0.0f64;
-    for db in [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0] {
-        let (_, sent) = study.send(image, (Air::Known(db), 0.5), Protection::Unequal).ok_or("no plan")?;
-        let symbols = sent.stream.len() / 2;
+    println!("\nEs/N0          packets lost, told and found   PSNR, told and found");
+    let (mut steady, mut fading) = (0.0f64, 0.0f64);
+    let points = [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0].map(Air::Known).into_iter().chain([5.0, 10.0, 15.0].map(Air::Fading));
+    for air in points {
+        let (_, sent) = study.send(image, (air, 0.5), Protection::Unequal).ok_or("no plan")?;
+        let rounds = if matches!(air, Air::Fading(_)) { 100 } else { 25 };
+        let waves = waves(&sent, 0.0);
         let totals = std::sync::Mutex::new([0.0; 4]);
         count_on_all_threads(|stream| {
-            for round in 0..25 {
-                let mut recording = vec![0.0; 8 * (symbols + 60)];
-                add_burst(&mut recording, (&sent.stream, 0, symbols), Burst { at: 64.0, phase: 0.0, strength: 1.0 });
-                hiss(&mut recording, db, 1_000 + 16 * round + stream);
+            for round in 0..rounds {
+                let (recording, gains) = fly(&sent, &waves, (air, 16 * round + stream as u32));
                 let (Some(mut told), Some(mut found)) = (Receiver::new(256, 256, 0), Receiver::new(256, 256, 0)) else { return 1 };
                 let mut line = vec![0.0; recording.len() / 4];
                 Matched::new().receive(&recording, &mut line);
-                let got = told.receive_all(&line[2 * (16 + 8)..], &sent.starts()).iter().filter(|r| r.is_ok()).count();
+                let line = &mut line[2 * (16 + 8)..];
+                for ((at, header), [real, imag]) in sent.frames.iter().zip(gains) {
+                    let power = real * real + imag * imag;
+                    for [a, b] in line[2 * at..2 * (at + header.symbols())].as_chunks_mut::<2>().0 {
+                        (*a, *b) = ((*a * real + *b * imag) / power, (*b * real - *a * imag) / power);
+                    }
+                }
+                let got = told.receive_all(line, &sent.starts()).iter().filter(|r| r.is_ok()).count();
                 let heard = listen(&mut found, &recording).iter().filter(|h| h.1.is_ok()).count();
                 let error = |r: &mut Receiver| r.picture().image().and_then(|got| image.mean_square(&got)).unwrap_or(f64::NAN);
                 let new = [got as f64, heard as f64, error(&mut told), error(&mut found)];
                 if let Ok(mut totals) = totals.lock() {
-                    totals.iter_mut().zip(new).for_each(|(total, new)| *total += new / 400.0);
+                    totals.iter_mut().zip(new).for_each(|(total, new)| *total += new / f64::from(16 * rounds));
                 }
             }
             0
@@ -1523,12 +1557,19 @@ fn check_found(image: &Image) -> Result<(), String> {
         let [told, found, a, b] = totals.into_inner().map_err(|_| "a thread failed")?;
         let lost = |got: f64| 100.0 - 100.0 * got / sent.frames.len() as f64;
         let [a, b] = [a, b].map(|error| 10.0 * (65_025.0 / error).log10());
-        println!("{db:>8} {:>15.2}% {:>6.2}% {a:>14.2} {b:>7.2} dB", lost(told), lost(found));
-        worst = if db < 2.0 { worst } else { worst.max(a - b) };
+        let (name, worst) = match air {
+            Air::Fading(db) => (format!("fading {db} dB"), &mut fading),
+            Air::Known(db) if db >= 2.0 => (format!("{db} dB"), &mut steady),
+            Air::Known(db) => (format!("{db} dB"), &mut 0.0),
+            Air::Unsure(_) => continue,
+        };
+        *worst = worst.max(a - b);
+        println!("{name:<13} {:>14.2}% {:>6.2}% {a:>14.2} {b:>7.2} dB", lost(told), lost(found));
     }
     println!();
     // 8,000 recordings put the cost at 3 dB at 0.13 dB, give or take 0.08. The goal was 0.1.
-    ensure(worst < 0.25, &format!("from 2 dB up, finding the packets costs at most 0.25 dB (worst {worst:.2})"))
+    ensure(steady < 0.25, &format!("from 2 dB up, finding the packets costs at most 0.25 dB (worst {steady:.2})"))?;
+    ensure(fading < 0.5, &format!("under fading, finding the packets costs at most 0.5 dB (worst {fading:.2})"))
 }
 
 fn check_holes() -> Result<(), String> {
